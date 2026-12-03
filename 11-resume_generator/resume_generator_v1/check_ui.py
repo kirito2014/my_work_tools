@@ -313,17 +313,17 @@ class ResumeValidationDialog(QDialog):
             _box(self, QMessageBox.Information, "成功",
                  f"校验完成！\n结果已保存至: {self.check_result_file}", QMessageBox.Ok).exec_()
 
-    def closeEvent(self, event):
-        """处理窗口关闭：校验进行中需确认，并让线程在当前文件结束后安全退出"""
+    def reject(self):
+        """所有关闭途径（取消按钮 / 窗口关闭 / Esc）都会经过 reject()：
+        校验进行中需确认，并让线程在当前文件结束后安全退出"""
         if self._thread is not None and self._thread.is_alive():
             if _box(self, QMessageBox.Question, "确认", "校验正在进行中，确定要取消并关闭吗？",
                     QMessageBox.Yes | QMessageBox.No).exec_() != QMessageBox.Yes:
-                event.ignore()
                 return
             self._stop_event.set()
             self._closing = True
             self._log("正在取消校验...")
-        event.accept()
+        super().reject()
 
 
 def main():
@@ -332,7 +332,7 @@ def main():
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     app = QApplication.instance() or QApplication(sys.argv)
     try:                                  # 与主程序保持同一套蓝色主题
-        from resume_gui_qt import apply_blue_theme
+        from resume_gui_qt5 import apply_blue_theme
         apply_blue_theme(app)
     except Exception:
         app.setStyle("Fusion")

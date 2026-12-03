@@ -7,8 +7,8 @@
   * 业务流程（解析 / 入库 / 生成 / 预处理 / 合并 / 特殊更新）保持不变
   * 性能：日志批量刷新、人员列表批量载入与筛选、目录索引代替重复扫描、
           去除固定等待、跳过无需转换的文件、后台模块在窗口显示后再加载
-  * bank_management.py / check_ui.py 仍是 tkinter 对话框，改为独立子进程运行
-    （无需改动这两个文件）
+  * 银行管理 (bank_management.py)、简历校验 (check_ui.py) 同样改为 Qt 对话框，
+    在本进程内运行（需使用配套的 PyQt5 版文件）
 
 依赖: pip install PyQt5      （可选: pillow，仅在 Qt 无法解码 .ico 时兜底）
 """
@@ -39,81 +39,9 @@ else:
 sys.path.append(base_dir)
 
 # ======================================================================
-# 子进程入口：运行仍基于 tkinter 的 bank_management / check_ui 对话框
-# （必须放在重型模块导入之前，保证子进程启动很快）
-# ======================================================================
-_TK_DIALOGS = {
-    "bank_management": ("bank_management", "BankManagementDialog"),
-}
-
-
-def _run_tk_dialog_main(which):
-    """以独立进程运行仍基于 tkinter 的对话框（Qt 与 Tk 不能共用一个事件循环）"""
-    import importlib
-    import importlib.util
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(encoding="utf-8")
-        except Exception:
-            pass
-    if which not in _TK_DIALOGS:
-        print(f"未知的对话框: {which}")
-        return 2
-    mod_name, cls_name = _TK_DIALOGS[which]
-    try:
-        module = importlib.import_module(mod_name)
-    except ImportError:
-        path = os.path.join(base_dir, mod_name + ".py")
-        if not os.path.exists(path):
-            print(f"未找到{mod_name}.py文件: {path}")
-            return 3
-        spec = importlib.util.spec_from_file_location(mod_name, path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
-    import tkinter as tk
-    try:
-        from ttkthemes import ThemedTk
-        host = ThemedTk(theme="arc")          # 与原版外观保持一致
-    except Exception:
-        host = tk.Tk()
-    # 对话框需要一个"可见"的宿主窗口（宿主被 withdraw 会连带隐藏 transient 子窗口），
-    # 因此把它缩成 1x1 放到屏幕外
-    host.geometry("1x1+-32000+-32000")
-    try:
-        host.attributes("-toolwindow", True)  # 仅 Windows 有效：不在任务栏显示
-    except Exception:
-        pass
-    code = 0
-    try:
-        dialog = getattr(module, cls_name)(parent=host)
-
-        # 必须用 mainloop() 而不是 wait_window()：对话框里的后台线程会调用 root.after()，
-        # Tk 要求主线程处于 mainloop 中，否则抛 "main thread is not in main loop"
-        def on_destroy(event):
-            if event.widget is dialog.root:
-                host.after(0, host.quit)
-        dialog.root.bind("<Destroy>", on_destroy, add="+")
-        host.mainloop()
-    except Exception:
-        traceback.print_exc()
-        code = 1
-    finally:
-        try:
-            host.destroy()
-        except Exception:
-            pass
-    return code
-
-
-if __name__ == "__main__" and len(sys.argv) >= 3 and sys.argv[1] == "--run-tk-dialog":
-    sys.exit(_run_tk_dialog_main(sys.argv[2]))
-
-# ======================================================================
 # PyQt5
 # ======================================================================
-from PyQt5.QtCore import (Qt, QObject, QTimer, QProcess, QProcessEnvironment,
-                          pyqtSignal)
+from PyQt5.QtCore import Qt, QObject, QTimer, pyqtSignal
 from PyQt5.QtGui import QIcon, QPixmap, QImage, QPalette, QColor, QFont
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QWidget, QDialog, QFrame, QVBoxLayout,
@@ -620,7 +548,7 @@ class ResumeGeneratorGUI(QMainWindow):
         self._person_rows = []             # [(item, 编号小写, 姓名小写, 部门, 部门小写)]
         self._person_list_visible = False
         self._logo_cache = {}
-        self._tk_proc = None
+        self._tool_dialogs = {}            # 打开过的工具对话框（保持引用）
 
         self._create_menu()
         self._create_widgets()
@@ -3159,93 +3087,46 @@ class ResumeGeneratorGUI(QMainWindow):
 
 
     # ==================================================================
-    # 银行管理 / 简历校验（仍为 tkinter 对话框 -> 独立子进程运行）
+    # 银行管理 / 简历校验（Qt 对话框，均在本进程内运行）
     # ==================================================================
-    def _launch_tk_dialog(self, which, title, on_done=None):
-        if self._tk_proc is not None and self._tk_proc.state() != QProcess.NotRunning:
-            show_info("提示", "已有一个工具窗口在运行")
-            return
-        proc = QProcess(self)
-        proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.setWorkingDirectory(base_dir)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONIOENCODING", "utf-8")
-        env.insert("PYTHONUTF8", "1")
-        proc.setProcessEnvironment(env)
-
-        def drain():
-            if sip.isdeleted(proc):
-                return
-            text = bytes(proc.readAllStandardOutput()).decode("utf-8", errors="replace")
-            for line in text.splitlines():
-                if line.strip():
-                    self._log(line.strip())
-
-        def finished(*_):
-            drain()
-            self.setEnabled(True)           # 解除"模态"
-            self.activateWindow()
-            self._tk_proc = None
-            if on_done:
-                on_done()
-
-        def failed(_err):
-            if not sip.isdeleted(proc) and proc.state() == QProcess.NotRunning and self._tk_proc is proc:
-                self.setEnabled(True)
-                self._tk_proc = None
-                show_error("错误", f"执行{title}功能失败: 无法启动子进程")
-
-        proc.readyReadStandardOutput.connect(drain)
-        proc.finished.connect(finished)
-        proc.errorOccurred.connect(failed)
-        if getattr(sys, 'frozen', False):
-            program, args = sys.executable, ["--run-tk-dialog", which]
-        else:
-            program, args = sys.executable, [os.path.abspath(__file__), "--run-tk-dialog", which]
-        self._log(f"启动{title}工具...")
-        self._tk_proc = proc
-        self.setEnabled(False)              # 与原版一致：工具关闭前主窗口不可操作
-        proc.start(program, args)
-
-    def closeEvent(self, event):
-        """关闭主窗口时结束仍在运行的 tk 子进程，避免 "QProcess: Destroyed while process is still running" """
-        proc = self._tk_proc
-        if proc is not None and not sip.isdeleted(proc) and proc.state() != QProcess.NotRunning:
-            proc.kill()
-            proc.waitForFinished(1000)
-        super().closeEvent(event)
-
-    def _show_bank_management_dialog(self):
-        """银行管理：关闭后刷新银行列表"""
-        self._launch_tk_dialog("bank_management", "银行管理", on_done=self._refresh_bank_list)
-
-    def _show_resume_validation(self):
-        """简历校验：Qt 对话框，直接在本进程内运行"""
+    def _open_qt_tool(self, module_name, class_name, title, on_closed=None):
+        """打开 Qt 版工具对话框（bank_management / check_ui）"""
         import importlib
         import importlib.util
         try:
             try:
-                check_ui = importlib.import_module("check_ui")
+                module = importlib.import_module(module_name)
             except ImportError:
-                path = os.path.join(base_dir, "check_ui.py")
+                path = os.path.join(base_dir, module_name + ".py")
                 if not os.path.exists(path):
-                    show_error("错误", f"未找到check_ui.py文件: {path}")
+                    show_error("错误", f"未找到{module_name}.py文件: {path}")
                     return
-                spec = importlib.util.spec_from_file_location("check_ui", path)
-                check_ui = importlib.util.module_from_spec(spec)
-                sys.modules["check_ui"] = check_ui
-                spec.loader.exec_module(check_ui)
-            if not getattr(check_ui, "QT_UI", False):
-                show_error("错误", "检测到旧的 tkinter 版 check_ui.py，请替换为 PyQt5 版本")
+                spec = importlib.util.spec_from_file_location(module_name, path)
+                module = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = module
+                spec.loader.exec_module(module)
+            if not getattr(module, "QT_UI", False):
+                show_error("错误", f"检测到旧的 tkinter 版 {module_name}.py，请替换为 PyQt5 版本")
                 return
-            self._log("启动简历校验工具...")
-            dlg = check_ui.ResumeValidationDialog(parent=self)
-            self._check_dialog = dlg            # 保持引用，防止被回收
-            dlg.finished.connect(lambda _r=0: self._log("简历校验工具执行完成"))
+            self._log(f"启动{title}工具...")
+            dlg = getattr(module, class_name)(parent=self)
+            self._tool_dialogs[module_name] = dlg          # 保持引用，防止被回收
+            if on_closed:
+                dlg.finished.connect(lambda _r=0: on_closed())
             dlg.show()
         except Exception as e:
-            show_error("错误", f"执行简历校验功能失败: {str(e)}")
+            show_error("错误", f"执行{title}功能失败: {str(e)}")
             self._log(traceback.format_exc())
+
+    def _show_bank_management_dialog(self):
+        """银行管理：关闭后刷新银行列表"""
+        self._open_qt_tool("bank_management", "BankManagementDialog", "银行管理",
+                           on_closed=self._refresh_bank_list)
+
+    def _show_resume_validation(self):
+        """简历校验"""
+        self._open_qt_tool("check_ui", "ResumeValidationDialog", "简历校验",
+                           on_closed=lambda: self._log("简历校验工具执行完成"))
 
     # ==================================================================
     # 填写示例
