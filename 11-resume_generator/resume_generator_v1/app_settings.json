@@ -1,0 +1,83 @@
+{
+  "folder": "D:\\github\\11-resume_generator\\resume_generator_v1\\output\\modify_json",
+  "export_format": "csv",
+  "fields": {
+    "基本信息": {
+      "工作年限": true,
+      "毕业时间": true,
+      "毕业院校": true,
+      "专业": true,
+      "最高学历": true,
+      "部门": true,
+      "职位": true,
+      "个人简介": true
+    },
+    "工作能力": {
+      "业务能力": false,
+      "资质认证": true,
+      "培训经历": false,
+      "技能标签": false
+    },
+    "附加信息": {
+      "一级部门": false,
+      "二级部门": false,
+      "岗位": false,
+      "职务类别": false,
+      "专业职级": true,
+      "公司邮箱": false,
+      "在职状态": false,
+      "入职时间": false,
+      "首次入职时间": false,
+      "司龄": false,
+      "发薪公司": false,
+      "常驻地": false,
+      "性别": true,
+      "出生日期": true,
+      "年龄": false,
+      "政治面貌": false,
+      "身份证号": false,
+      "联系电话": true,
+      "合同法人": false,
+      "籍贯": false
+    },
+    "特殊信息": {
+      "学位": true,
+      "参加工作时间": false,
+      "教育_学历类型": false,
+      "教育_毕业时间": false,
+      "教育_毕业院校": false,
+      "教育_专业": false,
+      "教育_最高学历": false
+    },
+    "工作经历": {
+      "工作_开始时间": false,
+      "工作_结束时间": false,
+      "工作_公司": false,
+      "工作_职位": false,
+      "工作_描述": false,
+      "工作_时长": false
+    },
+    "项目经历": {
+      "项目_开始时间": false,
+      "项目_结束时间": false,
+      "项目_名称": false,
+      "项目_角色": false,
+      "项目_描述": false,
+      "项目_时长": false
+    }
+  },
+  "merge_mode": {
+    "工作经历": true,
+    "项目经历": true
+  },
+  "merge_custom": {
+    "工作经历": {
+      "Position": true,
+      "JobDescription": false
+    },
+    "项目经历": {
+      "ProjectRole": true,
+      "JobDescription": false
+    }
+  }
+}
