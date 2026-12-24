@@ -16,6 +16,9 @@ else:
     parent_dir = os.path.dirname(current_dir)
     base_dir = os.path.dirname(parent_dir)
     sys.path.append(base_dir)
+if base_dir not in sys.path:
+    sys.path.append(base_dir)
+from package.utils.safety import atomic_write_json
 # print(f"当前文件路径: {current_file}")
 # print(f"当前目录: {current_dir}")
 # print(f"父级目录: {parent_dir}")
@@ -83,6 +86,53 @@ except ImportError:
 
 if dj_alter is None:
     print("警告: 未能导入 doc_2_json_alter 模块，将无法使用备用提取功能")
+
+
+import re
+
+
+# 只有这些模板上下文键会参与 |round / |int 数值过滤器或项目时长除法。
+# 工号、证件号、手机号、日期、编号等不在其中，必须保留字符串及前导零。
+NUMERIC_TEMPLATE_FIELDS = {
+    "age", "work", "years", "dur",              # key_map_convert 后的短键
+    "Age", "WorkYears", "CompanyYears", "Duration",  # 兼容直接传长键上下文
+}
+
+
+def _coerce_numeric_field(value):
+    """把模板需要数值运算的字段转为 int/float；解析失败保持原值。"""
+    if isinstance(value, bool) or isinstance(value, (int, float)):
+        return value
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    # 兼容“35岁 / 10年 / 8.5年”等仅带常见中文单位的纯数字值。
+    match = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*(?:岁|年|月)?", text)
+    if not match:
+        return value
+    number_text = match.group(1)
+    try:
+        if "." in number_text:
+            return float(number_text)
+        return int(number_text)
+    except ValueError:
+        return value
+
+
+def sanitize_template_data(data, parent_key=None):
+    """深拷贝模板上下文，仅对数值过滤器字段做受控类型转换。
+
+    普通字符串保持原样，尤其 ``07003`` 员工号、证件号、手机号、日期不得被
+    自动 int 化；``age/work/years/dur`` 是模板里实际用了 round/int/除法的字段，
+    需为 int/float，否则 Jinja 会报 ``type str doesn't define __round__``。
+    """
+    if isinstance(data, dict):
+        return {key: sanitize_template_data(value, key) for key, value in data.items()}
+    if isinstance(data, list):
+        return [sanitize_template_data(item, parent_key) for item in data]
+    if parent_key in NUMERIC_TEMPLATE_FIELDS:
+        return _coerce_numeric_field(data)
+    return data
 
 
 def generate_resume_from_json(person_data, template_path, output_folder, person_name, bankname=None, merge_to_single_file=False):
@@ -156,26 +206,7 @@ def generate_resume_from_json(person_data, template_path, output_folder, person_
                 print(f"{person_name} 批量生成Excel简历时出错: {str(e)}")
                 return None
         
-        # 修复可能的类型错误，确保数字类型才会被round操作处理
-        # 递归检查并转换可能存在的数字字符串
-        def sanitize_data(data):
-            if isinstance(data, dict):
-                return {key: sanitize_data(value) for key, value in data.items()}
-            elif isinstance(data, list):
-                return [sanitize_data(item) for item in data]
-            elif isinstance(data, str):
-                # 尝试将数字字符串转换为数字类型
-                try:
-                    if '.' in data:
-                        return float(data)
-                    else:
-                        return int(data)
-                except ValueError:
-                    return data
-            return data
-        
-        # 清理数据以避免类型错误
-        sanitized_data = sanitize_data(person_data)
+        sanitized_data = sanitize_template_data(person_data)
         
         # 加载Word模板
         doc = DocxTemplate(template_path)
@@ -297,23 +328,23 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
         # 验证模板文件存在性
         if not os.path.isfile(template_path):
             print(f"[ERROR] 关键错误：模板文件不存在 {os.path.abspath(template_path)}")
-            return
+            return False
         
         # 检查模板文件格式
         template_ext = os.path.splitext(template_path)[1].lower()
         if template_ext not in ['.docx', '.xlsx']:
             print(f"[ERROR] 不支持的模板格式: {template_ext}。仅支持.docx和.xlsx格式。")
-            return
+            return False
             
         # 验证Doc/Docx文件存在性（仅在input_file不为None时检查）
         if input_file is not None and not os.path.isfile(input_file):
             print(f"[ERROR] 关键错误：Doc/Docx源文件不存在 {os.path.abspath(input_file)}")
-            return
+            return False
 
         # 验证模板文件存在性
         if not os.path.isfile(template_path):
             print(f"[ERROR] 关键错误：模板文件不存在 {os.path.abspath(template_path)}")
-            return
+            return False
 
         # ========== 数据准备阶段 ========== 
         # 只有当input_file不为None时，才执行JSON生成逻辑
@@ -325,7 +356,7 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
                     print(f"[DELETE] 已清除旧版JSON文件：{json_data}")
                 except Exception as e:
                     print(f"[ERROR] 删除旧JSON文件失败：{str(e)}")
-                    return
+                    return False
 
             # 处理Doc/Docx生成新JSON
             print("\n[INFO] 正在转换Doc/Docx数据...")
@@ -345,17 +376,17 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
                         import doc_converter as dc
                     except ImportError:
                         print("错误: 未找到 doc_converter.py 文件")
-                        sys.exit(1)
+                        return False
                 processed_doc_path = dc.convert_doc_to_docx(input_file, temp_dir)
             elif not input_file.lower().endswith('.docx'):
                 print(f"[ERROR] 不支持的文件格式: {input_file}。仅支持.doc和.docx格式。")
-                return
+                return False
 
             # 提取原始数据
             raw_resume_data = dj.extract_resume_universal(processed_doc_path)
             if not raw_resume_data:
                 print("[ERROR] Doc/Docx提取数据失败，请检查文档格式")
-                return
+                return False
 
             # 从文件名中提取工号
             emp_no = dj.extract_emp_no_from_filename(input_file)
@@ -364,17 +395,8 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
             result = dj.convert_to_template_format(raw_resume_data, emp_no)
             if not result:
                 print("[ERROR] Doc/Docx转换JSON失败，请检查文档数据格式")
-                return
+                return False
 
-            # 保存新版JSON文件
-            try:
-                with open(json_data, 'w', encoding='utf-8') as f:
-                    json.dump(result, f, ensure_ascii=False, indent=4)
-                print(f"[OK] 已生成新版JSON文件：{json_data}")
-            except Exception as e:
-                print(f"[ERROR] JSON文件保存失败：{str(e)}")
-                return
-            
             # 检查生成的JSON数据是否有效
             is_valid, missing_info = check_json_data_validity(result)
             if not is_valid and dj_alter:
@@ -382,28 +404,35 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
                 print("[INFO] 尝试使用备用提取方式(doc_2_json_alter)重新生成...")
                 
                 try:
-                    # 使用备用模块重新提取数据
-                    alt_result = dj_alter.extract_resume_alt(processed_doc_path)
-                    if alt_result:
-                        # 再次检查备用生成的数据
+                    # 内存模式：备用只返回数据，验证通过后统一写 GUI/调用方目标。
+                    alt_result = dj_alter.extract_resume_alt(processed_doc_path, write_file=False)
+                    if isinstance(alt_result, dict) and alt_result:
                         is_alt_valid, alt_missing_info = check_json_data_validity(alt_result)
                         if is_alt_valid:
-                            # 保存备用生成的JSON文件
-                            with open(json_data, 'w', encoding='utf-8') as f:
-                                json.dump(alt_result, f, ensure_ascii=False, indent=4)
-                            print(f"[OK] 已使用备用方式生成更有效的JSON文件：{json_data}")
+                            result = alt_result
+                            is_valid = True
+                            print("[OK] 备用方式生成了有效数据")
                         else:
                             print(f"[WARNING] 备用提取方式生成的数据仍然存在问题：{alt_missing_info}")
                     else:
                         print("[ERROR] 备用提取方式失败")
                 except Exception as e:
                     print(f"[ERROR] 使用备用提取方式时出错：{str(e)}")
+            if not is_valid:
+                print(f"[ERROR] JSON数据验证失败：{missing_info}")
+                return False
+            try:
+                atomic_write_json(json_data, result, indent=4)
+                print(f"[OK] 已生成新版JSON文件：{json_data}")
+            except Exception as e:
+                print(f"[ERROR] JSON文件保存失败：{str(e)}")
+                return False
         else:
             # 如果input_file为None，说明是批量生成模式，直接使用已有JSON文件
             print(f"\n[INFO] 批量生成模式：使用现有JSON文件 {os.path.basename(json_data)}")
             if not os.path.exists(json_data):
                 print(f"[ERROR] JSON文件不存在：{json_data}")
-                return
+                return False
 
         # ========== 简历生成阶段 ========== 
         print("\n[INFO] 开始生成简历文档...")
@@ -412,7 +441,7 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
             
             if not data:
                 print("[ERROR] JSON数据为空，终止流程")
-                return
+                return False
             
             # 从文件名中提取工号，用于匹配info_json中的信息
             json_filename = os.path.basename(json_data)
@@ -483,6 +512,7 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
                         except ImportError:
                             print("错误: 未找到 render_2_excel.py 文件")
                             success_count = 0
+                            return False
 
                     # 调用批量生成函数
                     batch_success, batch_failed = r2e.batch_generate_resumes_excel(
@@ -523,12 +553,13 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
             print(f"[INFO] 输出路径：{os.path.abspath(output_folder)}")
             if len(valid_names) > success_count:
                 print("[WARNING] 失败详情请查看上方错误提示")
+            return bool(valid_names) and success_count == len(valid_names)
 
     except Exception as e:
         print(f"\n[ERROR] 全局异常：{str(e)}")
         import traceback
         traceback.print_exc()
-        sys.exit(1)
+        return False
 
 
 # 配置文件（示例）

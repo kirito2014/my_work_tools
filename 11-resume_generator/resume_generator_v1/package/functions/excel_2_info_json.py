@@ -1,19 +1,22 @@
 import os
 import json
 import sys
-
-# 导入pandas
-try:
-    import pandas as pd
-except ImportError:
-    print("错误: 未找到pandas模块，请使用 pip install pandas 安装")
-    sys.exit(1)
+import math
 
 # 添加项目根目录到Python路径
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 # 导入ExcelReader类
 from package.utils.excel_reader import ExcelReader
+from package.utils.safety import atomic_write_json, normalize_emp_no
+
+
+def _is_blank_cell(value):
+    if value is None:
+        return True
+    if isinstance(value, float) and math.isnan(value):
+        return True
+    return isinstance(value, str) and value.strip().lower() in ("nan", "nat")
 
 def translate_headers(excel_headers):
     """
@@ -78,7 +81,7 @@ def convert_excel_to_json(excel_file_path, sheet_name="数据-人事花名册导
             for i, value in enumerate(row):
                 if i < len(translated_headers):
                     # 处理空值
-                    if pd.isna(value):
+                    if _is_blank_cell(value):
                         value = ""
                     elif isinstance(value, str):
                         value = value.strip()
@@ -115,6 +118,8 @@ def create_modify_json_format(employee_data):
             if key == "Name":
                 # 去除Name字段中的数字
                 value = ''.join([char for char in str(value) if not char.isdigit()])
+            elif key == "EmpNo":
+                value = normalize_emp_no(value)
             addition_info[key] = value
         
         # 按照modify_json格式组织数据
@@ -125,66 +130,55 @@ def create_modify_json_format(employee_data):
     return modify_data
 
 def save_json_files(modify_data, output_dir):
-    """
-    保存JSON文件到指定目录
-    """
-    # 确保输出目录存在
+    """原子保存 JSON 文件，返回实际写盘成功的数量。"""
     os.makedirs(output_dir, exist_ok=True)
-    
+    saved = 0
     for name, data in modify_data.items():
         # 从AdditionInfo中获取工号和姓名，并将工号格式化为5位数（补齐前导零）
         emp_no = data["AdditionInfo"].get("EmpNo", "未知工号")
-        # 如果是数字工号，格式化为5位数
         if emp_no != "未知工号" and emp_no.isdigit():
             emp_no = emp_no.zfill(5)
-        # 构建文件名
         filename = os.path.join(output_dir, f"{emp_no}_{name}_人员信息.json")
-        
-        # 保存JSON文件
         try:
-            with open(filename, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            atomic_write_json(filename, data, indent=2)
+            saved += 1
             print(f"[OK] 已保存信息JSON: {emp_no}_{name}_人员信息.json")
         except Exception as e:
             print(f"[ERROR] 保存 {emp_no}_{name}_人员信息.json 时出错: {e}")
+    return saved
 
-def main():
-    # 设置默认的Excel文件路径
-    default_excel_path = os.path.join("input", "技术人员名单-11月.xlsx")
-    
-    # 允许用户通过命令行参数指定Excel文件路径
-    if len(sys.argv) > 1:
-        excel_file_path = sys.argv[1]
-    else:
-        excel_file_path = default_excel_path
-        print(f"未指定Excel文件路径，使用默认路径: {excel_file_path}")
-    
-    # 确保Excel文件存在
+
+def main(excel_file_path=None):
+    """读取人员 Excel 并写 info_json，返回成功写盘数量。
+
+    可由 GUI 直接传路径调用，不依赖修改全局 sys.argv；失败通过异常向上传播，
+    由命令行入口转换成退出码、由 GUI 显示为失败而不是“完成”。
+    """
+    if not excel_file_path:
+        excel_file_path = (sys.argv[1] if len(sys.argv) > 1
+                           else os.path.join("input", "技术人员名单-11月.xlsx"))
+        if len(sys.argv) <= 1:
+            print(f"未指定Excel文件路径，使用默认路径: {excel_file_path}")
     if not os.path.exists(excel_file_path):
-        print(f"错误: Excel文件不存在: {excel_file_path}")
-        sys.exit(1)
-    
-    # 设置输出目录（与modify_json同级）
+        raise FileNotFoundError(f"Excel文件不存在: {excel_file_path}")
+
     output_dir = os.path.join(os.getcwd(), "output", "info_json")
-    
     print("开始处理Excel文件...")
-    
-    # 转换Excel数据为JSON
     employee_data = convert_excel_to_json(excel_file_path)
-    
     if not employee_data:
-        print("没有成功转换任何数据，程序退出")
-        sys.exit(1)
-    
+        raise ValueError("Excel中没有成功转换任何人员数据，请检查工作表名、表头和数据")
     print(f"成功转换 {len(employee_data)} 条员工数据")
-    
-    # 创建符合modify_json格式的数据
     modify_data = create_modify_json_format(employee_data)
-    
-    # 保存JSON文件
-    save_json_files(modify_data, output_dir)
-    
+    saved_count = save_json_files(modify_data, output_dir)
+    if saved_count == 0:
+        raise RuntimeError("人员信息JSON全部保存失败，请检查输出目录权限")
     print(f"\n处理完成！所有JSON文件已保存到: {output_dir}")
+    return saved_count
+
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"错误: {exc}")
+        sys.exit(1)

@@ -1,5 +1,7 @@
 # 简历生成器项目说明
 
+> **当前入口**：[resume_gui_qt5.py](resume_gui_qt5.py)（PyQt5）。下文部分脚本名（如 `resume_gui.py`、`gen_resume.py`、`resume_generator.py`）是旧版资料中的历史名称，仓库中不一定存在。
+
 ## 项目概述
 这是一个用于生成和管理员工简历的工具，支持从Excel文件导入员工信息并生成标准格式的JSON文件，用于简历生成。
 
@@ -61,7 +63,7 @@
 
 #### 2.1 图形用户界面
 
-运行 `resume_gui.py` 脚本，启动图形用户界面。
+运行 `python resume_gui_qt5.py` 启动 PyQt5 图形界面。
 
 #### 2.2 命令行界面
 
@@ -69,9 +71,9 @@
 
 ### 1. 入口脚本
 
-#### 1.1 resume_gui.py
+#### 1.1 resume_gui_qt5.py
 - **功能**: 简历生成器图形用户界面
-- **使用方法**: 直接运行 `python resume_gui.py`
+- **使用方法**: 直接运行 `python resume_gui_qt5.py`
 - **核心功能**:
   - 简历文件解析入库: 选择Word文档解析为JSON格式
   - 简历生成: 全量或按名单生成指定银行的简历文档

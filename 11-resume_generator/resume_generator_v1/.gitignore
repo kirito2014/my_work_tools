@@ -1,0 +1,32 @@
+# 个人数据与运行产物：禁止提交到 Git（本地文件保留）
+input/
+output/
+logs/
+temp/
+数据下载/
+id_card/
+package/output/
+package/functions/数据下载/
+app_settings.json
+config/emp_list.json
+config/selected_list*.txt
+config/refresh_bank_list.flag
+template/result.json
+template/人员简历汇总_*.xlsx
+
+# 虚拟环境与打包产物
+gene/
+build/
+dist/
+build_optimized*/
+dist_optimized*/
+*.exe
+*.log
+__pycache__/
+*.py[cod]
+
+# 根仓库 .gitignore 忽略了 *.spec；本项目需要把可复现打包配置作为源码提交
+!*.spec
+
+# 旧版实验备份脚本（本地保留，不作为本次代码变更提交）
+not_use_resume_gui.py

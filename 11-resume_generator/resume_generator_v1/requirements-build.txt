@@ -1,0 +1,3 @@
+# 使用 gene\Scripts\activate 对应虚拟环境打包优化版时所需的构建工具。
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10

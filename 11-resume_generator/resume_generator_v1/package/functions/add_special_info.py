@@ -11,137 +11,130 @@
 import os
 import json
 import re
+import sys
 from datetime import datetime
 from typing import Dict, Optional
 
-def process_special_info(json_file_path: str) -> bool:
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from package.utils.safety import atomic_write_json
+
+GENERATED_SPECIAL_KEYS = ("Degree", "StartWorkDate", "EducationList")
+
+
+def _parse_education_field(field_value):
+    """解析“最高学历:本科|第一学历:大专”或单值，返回 {学历类型: 值}。"""
+    if not field_value or field_value == '/':
+        return {}
+    value = str(field_value).strip()
+    if not value or value == '/':
+        return {}
+    result = {}
+    if '最高学历:' in value and '|' in value:
+        for part in value.split('|'):
+            if ':' in part:
+                edu_type, edu_value = part.split(':', 1)
+                if edu_value.strip() not in ('', '/'):
+                    result[edu_type.strip()] = edu_value.strip()
+        return result
+    # “最高学历:本科”这种带前缀但无 | 的新格式也应解析为最高学历。
+    if value.startswith('最高学历:'):
+        value = value.split(':', 1)[1].strip()
+    return {"最高学历": value} if value and value != '/' else {}
+
+
+def _compute_person_special_info(person_data):
+    """按当前 AdditionInfo/BasicInfo/WorkExperience 重算 SpecialInfo。
+
+    每次先移除本模块生成的旧键，再按当前源字段生成，避免字段变空/不可解析时
+    仍保留上一次的 Degree/StartWorkDate/EducationList。未知的自定义 SpecialInfo
+    键保留。返回是否至少生成了一项当前有效特殊字段。
     """
-    处理JSON文件的特殊字段信息
-    
-    参数:
-        json_file_path: JSON文件路径
-    
-    返回:
-        bool: 处理是否成功
+    if not isinstance(person_data, dict):
+        return False
+    existing = person_data.get("SpecialInfo")
+    special_info = dict(existing) if isinstance(existing, dict) else {}
+    for key in GENERATED_SPECIAL_KEYS:
+        special_info.pop(key, None)
+
+    addition = person_data.get("AdditionInfo") if isinstance(person_data.get("AdditionInfo"), dict) else {}
+    basic = person_data.get("BasicInfo") if isinstance(person_data.get("BasicInfo"), dict) else {}
+
+    highest_education = str(addition.get("HighestEducation", "") or basic.get("HighestEducation", "") or "").strip()
+    if highest_education:
+        degree_map = {"大专": "/", "专科": "/", "本科": "学士", "研究生": "硕士"}
+        special_info["Degree"] = degree_map.get(highest_education, highest_education)
+
+    work_experiences = person_data.get("WorkExperience")
+    if isinstance(work_experiences, list):
+        # 从最近一段往前找，第一条可解析开始时间；旧数据字段为空时不能留旧值。
+        for exp in reversed(work_experiences):
+            if isinstance(exp, dict):
+                formatted_date = format_work_date(str(exp.get("StartTime", "") or "").strip())
+                if formatted_date:
+                    special_info["StartWorkDate"] = formatted_date
+                    break
+
+    education_entries = []
+    if basic:
+        time_map = _parse_education_field(basic.get("GraduationTime", ""))
+        school_map = _parse_education_field(basic.get("GraduationSchool", ""))
+        major_map = _parse_education_field(basic.get("Major", ""))
+        highest_map = _parse_education_field(basic.get("HighestEducation", ""))
+        preferred_order = ["最高学历", "第一学历", "第二学历", "第三学历"]
+        found_types = set(time_map) | set(school_map) | set(major_map) | set(highest_map)
+        ordered_types = [t for t in preferred_order if t in found_types]
+        ordered_types += sorted(t for t in found_types if t not in preferred_order)
+        for edu_type in ordered_types:
+            entry = {
+                "DegreeType": edu_type,
+                "GraduationTime": time_map.get(edu_type, ""),
+                "GraduationSchool": school_map.get(edu_type, ""),
+                "Major": major_map.get(edu_type, ""),
+                "HighestEducation": highest_map.get(edu_type, ""),
+            }
+            if any(str(v).strip() for k, v in entry.items() if k != "DegreeType"):
+                education_entries.append(entry)
+    if education_entries:
+        special_info["EducationList"] = education_entries
+
+    if special_info:
+        person_data["SpecialInfo"] = special_info
+    else:
+        person_data.pop("SpecialInfo", None)
+    return any(key in special_info for key in GENERATED_SPECIAL_KEYS)
+
+
+def process_special_info(json_file_path: str) -> bool:
+    """按当前源字段重算 JSON 中所有人员对象的 SpecialInfo 并原子写回。
+
+    返回 True 表示文件已正常处理且每个人员都生成了至少一项有效特殊字段。
     """
     try:
-        # 读取JSON文件
         with open(json_file_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        
-        # 获取人员名称（假设JSON根对象只有一个键）
-        if not data or not isinstance(data, dict):
+        if not isinstance(data, dict) or not data:
             return False
-        
-        person_name = list(data.keys())[0]
-        person_data = data[person_name]
-        
-        # 初始化SpecialInfo对象
-        if "SpecialInfo" not in person_data:
-            person_data["SpecialInfo"] = {}
-        elif not isinstance(person_data["SpecialInfo"], dict):
-            person_data["SpecialInfo"] = {}
-        
-        special_info = person_data["SpecialInfo"]
-        
-        # 处理学位(Degree)字段
-        if "AdditionInfo" in person_data and person_data["AdditionInfo"]:
-            highest_education = person_data["AdditionInfo"].get("HighestEducation", "")
-            
-            # 学位转码逻辑
-            if highest_education == "大专":
-                special_info["Degree"] = "/"
-            elif highest_education == "专科":
-                special_info["Degree"] = "/"
-            elif highest_education == "本科":
-                special_info["Degree"] = "学士"
-            elif highest_education == "研究生":
-                special_info["Degree"] = "硕士"
-            elif highest_education:
-                special_info["Degree"] = highest_education
-        
-        # 处理参加工作时间(StartWorkDate)字段
-        if "WorkExperience" in person_data and isinstance(person_data["WorkExperience"], list):
-            work_experiences = person_data["WorkExperience"]
-            
-            if work_experiences:
-                # 获取最后一个工作经历的开始时间
-                last_experience = work_experiences[-1]
-                start_time = last_experience.get("StartTime", "")
 
-                if start_time:
-                    # 格式化时间为"YYYY年MM月"
-                    formatted_date = format_work_date(start_time)
-                    if formatted_date:
-                        special_info["StartWorkDate"] = formatted_date
-        
-        # 处理学历信息 - 修改后的逻辑
-        if "BasicInfo" in person_data and person_data["BasicInfo"]:
-            # 初始化教育经历列表
-            special_info["EducationList"] = []
-            
-            # 提取所有学历相关字段
-            graduation_time = person_data["BasicInfo"].get("GraduationTime", "")
-            graduation_school = person_data["BasicInfo"].get("GraduationSchool", "")
-            major = person_data["BasicInfo"].get("Major", "")
-            highest_education = person_data["BasicInfo"].get("HighestEducation", "")
-            
-            # 解析新的格式：最高学历:xxxx|第一学历:xxxx
-            def parse_education_field(field_value):
-                """解析教育相关字段，返回字典 {学历类型: 值}"""
-                result = {}
-                if field_value and field_value != '/':
-                    # 检查是否是新的格式（包含"最高学历:"和"|"）
-                    if '最高学历:' in field_value and '|' in field_value:
-                        # 按竖线分割不同的学历类型
-                        parts = field_value.split('|')
-                        for part in parts:
-                            # 按冒号分割类型和值
-                            if ':' in part:
-                                edu_type, edu_value = part.split(':', 1)
-                                result[edu_type.strip()] = edu_value.strip()
-                    else:
-                        # 如果是单独的值，默认为最高学历
-                        result["最高学历"] = field_value
-                return result
-            
-            # 解析各个字段
-            graduation_time_dict = parse_education_field(graduation_time)
-            graduation_school_dict = parse_education_field(graduation_school)
-            major_dict = parse_education_field(major)
-            highest_education_dict = parse_education_field(highest_education)
-            
-            # 获取所有存在的学历类型
-            all_edu_types = set()
-            all_edu_types.update(graduation_time_dict.keys())
-            all_edu_types.update(graduation_school_dict.keys())
-            all_edu_types.update(major_dict.keys())
-            all_edu_types.update(highest_education_dict.keys())
-            
-            # 如果没有检测到任何学历类型，默认使用最高学历
-            if not all_edu_types:
-                all_edu_types = ["最高学历"]
-            
-            # 为每种学历类型创建教育经历条目
-            for edu_type in all_edu_types:
-                special_info["EducationList"].append({
-                    "DegreeType": edu_type,
-                    "GraduationTime": graduation_time_dict.get(edu_type, ""),
-                    "GraduationSchool": graduation_school_dict.get(edu_type, ""),
-                    "Major": major_dict.get(edu_type, ""),
-                    "HighestEducation": highest_education_dict.get(edu_type, "")
-                })
+        processed_any = False
+        all_ok = True
+        for _person_name, person_data in data.items():
+            if not isinstance(person_data, dict):
+                continue
+            processed_any = True
+            if not _compute_person_special_info(person_data):
+                all_ok = False
 
-        # 写回文件
-        with open(json_file_path, 'w', encoding='utf-8') as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
-        
-        # 验证SpecialInfo是否成功添加
-        return validate_special_info(json_file_path)
-        
+        if not processed_any:
+            return False
+        atomic_write_json(json_file_path, data, indent=4)
+        return all_ok and validate_special_info(json_file_path)
     except Exception as e:
         print(f"处理特殊字段时出错: {str(e)}")
         return False
+
 
 def format_work_date(date_str: str) -> Optional[str]:
     """
@@ -189,32 +182,34 @@ def format_work_date(date_str: str) -> Optional[str]:
     return None
 
 def validate_special_info(json_file_path: str) -> bool:
-    """
-    验证SpecialInfo字段是否成功添加
-    
-    参数:
-        json_file_path: JSON文件路径
-    
-    返回:
-        bool: 验证是否通过
-    """
+    """验证每个人员都有非空、类型正确且来源可解释的 SpecialInfo。"""
     try:
         with open(json_file_path, 'r', encoding='utf-8') as f:
             data = json.load(f)
-        
         if not data or not isinstance(data, dict):
             return False
-        
-        person_name = list(data.keys())[0]
-        person_data = data[person_name]
-        
-        # 检查SpecialInfo是否存在且为字典
-        if "SpecialInfo" not in person_data or not isinstance(person_data["SpecialInfo"], dict):
-            return False
-        
-        return True
+        checked = 0
+        for _name, person_data in data.items():
+            if not isinstance(person_data, dict):
+                continue
+            checked += 1
+            special = person_data.get("SpecialInfo")
+            if not isinstance(special, dict) or not special:
+                return False
+            if not any(key in special for key in GENERATED_SPECIAL_KEYS):
+                return False
+            if "Degree" in special and (not isinstance(special["Degree"], str) or not special["Degree"].strip()):
+                return False
+            if "StartWorkDate" in special and (not isinstance(special["StartWorkDate"], str) or not special["StartWorkDate"].strip()):
+                return False
+            if "EducationList" in special:
+                edu_list = special["EducationList"]
+                if not isinstance(edu_list, list) or not edu_list or not all(isinstance(e, dict) for e in edu_list):
+                    return False
+        return checked > 0
     except Exception:
         return False
+
 
 def process_directory(json_dir: str, log_func=None) -> Dict:
     """

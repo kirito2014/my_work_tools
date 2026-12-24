@@ -34,21 +34,26 @@ def get_base_dir():
 
 
 def sanitize_data(data):
-    """清理数据以避免类型错误"""
+    """深拷贝模板上下文，只复制结构，不把工号/证件/日期等字符串转数值。"""
     if isinstance(data, dict):
         return {key: sanitize_data(value) for key, value in data.items()}
     elif isinstance(data, list):
         return [sanitize_data(item) for item in data]
-    elif isinstance(data, str):
-        # 尝试将数字字符串转换为数字类型
-        try:
-            if '.' in data:
-                return float(data)
-            else:
-                return int(data)
-        except ValueError:
-            return data
     return data
+
+
+def normalize_person_data(person_data):
+    """Excel 渲染器统一使用短键；同时兼容直接传入长键 JSON 的旧调用方。"""
+    if not isinstance(person_data, dict):
+        return {}
+    if any(k in person_data for k in ("BasicInfo", "WorkExperience", "ProjectExperience",
+                                       "WorkAbility", "AdditionInfo", "SpecialInfo")):
+        try:
+            from package.functions.key_map_convert import convert_keys
+            return convert_keys(person_data)
+        except Exception as e:
+            print(f"长键转短键失败，按原数据渲染: {e}")
+    return person_data
 
 
 def find_placeholder_cells(worksheet) -> Dict[str, List[str]]:
@@ -187,6 +192,7 @@ def prepare_work_experience_data(person_data: Dict[str, Any]) -> Dict[str, List]
         '工作描述': []
     }
     
+    person_data = normalize_person_data(person_data)
     # 获取工作经历数据
     we = person_data.get('we', [])
     if not isinstance(we, list):
@@ -236,6 +242,7 @@ def prepare_project_experience_data(person_data: Dict[str, Any]) -> Dict[str, Li
         '项目描述': []
     }
     
+    person_data = normalize_person_data(person_data)
     # 获取项目经历数据
     pe = person_data.get('pe', [])
     if not isinstance(pe, list):
@@ -793,6 +800,7 @@ def create_person_sheet_with_formatting(template_worksheet: openpyxl.worksheet.w
     Returns:
         创建的新工作表
     """
+    person_data = normalize_person_data(person_data)
     # 创建新工作表
     new_sheet = target_workbook.create_sheet(title=f"{person_name}_简历")
     
@@ -1000,6 +1008,7 @@ def extract_person_summary_info(person_data: Dict[str, Any]) -> Dict[str, Any]:
     summary_info = {}
     
     try:
+        person_data = normalize_person_data(person_data)
         # 提取基本信息
         ai_info = person_data.get('ai', {})
         bi_info = person_data.get('bi', {})
@@ -1399,6 +1408,10 @@ def generate_resume_from_excel_original(person_data: Dict[str, Any], template_pa
         return None
 
 
+# 兼容旧的脚本/调用方名称（CLI 和部分老代码使用 generate_resume_from_excel）。
+generate_resume_from_excel = generate_resume_from_excel_original
+
+
 def batch_generate_resumes_excel(json_files_dir: str, template_path: str, 
                                bankname: str, person_names: List[str] = None, 
                                merge_to_single_file: bool = True) -> tuple:
@@ -1466,10 +1479,14 @@ def batch_generate_resumes_excel(json_files_dir: str, template_path: str,
                     print(f"处理JSON文件 {json_file} 时出错: {str(e)}")
                     failed_count += 1
             
-            # 生成输出文件名 - 修改为要求的格式
-            current_date = datetime.now().strftime("%Y%m%d")
-            output_filename = f"{bankname}_合并简历_{current_date}.xlsx"
-            output_path = os.path.join(output_folder, output_filename)
+            # 同日重复生成不能覆盖旧批次：加时分秒，若同秒仍冲突再追加序号。
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stem = f"{bankname}_合并简历_{stamp}"
+            output_path = os.path.join(output_folder, stem + ".xlsx")
+            serial = 2
+            while os.path.exists(output_path):
+                output_path = os.path.join(output_folder, f"{stem}_{serial}.xlsx")
+                serial += 1
             
             # 生成合并的Excel文件
             result = generate_multiple_resumes_in_one_file(all_person_data, template_path, output_path)
@@ -1517,8 +1534,8 @@ def batch_generate_resumes_excel(json_files_dir: str, template_path: str,
                                 output_filename = f"{bankname}人员简历_{person_name}_{current_date}.xlsx"
                                 output_path = os.path.join(output_folder, output_filename)
                                 
-                                result = generate_resume_from_excel(
-                                    person_data, template_path, output_path
+                                result = generate_resume_from_excel_original(
+                                    person_data, template_path, output_folder, person_name, bankname
                                 )
                                 
                                 if result:

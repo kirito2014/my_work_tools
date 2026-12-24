@@ -19,6 +19,10 @@ import sys
 import subprocess
 import threading
 import traceback
+import uuid
+
+from package.utils.safety import atomic_write_text
+from package.utils.template_resolver import resolve_bank_template
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QPixmap
@@ -40,6 +44,7 @@ BANK_LIST_CONFIG = os.path.join(base_dir, 'config', 'bank_list.config')
 BANK_PICS_DIR = os.path.join(base_dir, 'resources', 'bank_pics')
 CONVERTER_PATH = os.path.join(base_dir, 'package', 'utils', 'icon_converter.py')
 ILLEGAL_NAME_CHARS = '\\/:*?"<>|'
+_BANKS_LOCK = threading.RLock()
 
 
 def _box(parent, icon, title, text, buttons=QMessageBox.Ok):
@@ -71,6 +76,7 @@ class BankManagementDialog(QDialog):
         self.selected_bank = ""               # 当前选中的银行
         self._converter = None
         self._converter_tried = False
+        self._busy = False
 
         self._init_ui()
         self.sig_log.connect(self._append_log)
@@ -133,8 +139,10 @@ class BankManagementDialog(QDialog):
         l4 = QHBoxLayout(g4)
         self.add_button = self._btn("添加/更新银行", self._add_bank, accent=True, min_width=120)
         l4.addWidget(self.add_button)
-        l4.addWidget(self._btn("修改选中银行", self._modify_bank, min_width=110))
-        l4.addWidget(self._btn("删除选中银行", self._delete_bank, danger=True, min_width=110))
+        self.modify_button = self._btn("修改选中银行", self._modify_bank, min_width=110)
+        self.delete_button = self._btn("删除选中银行", self._delete_bank, danger=True, min_width=110)
+        l4.addWidget(self.modify_button)
+        l4.addWidget(self.delete_button)
         l4.addStretch(1)
         l4.addWidget(self._btn("关闭", self.close, min_width=80))
         lay.addWidget(g4)
@@ -174,6 +182,12 @@ class BankManagementDialog(QDialog):
     def _append_log(self, text):
         self.log_text.appendPlainText(text)
 
+    def _set_busy(self, busy):
+        self._busy = bool(busy)
+        self.add_button.setEnabled(not busy)
+        self.modify_button.setEnabled(not busy)
+        self.delete_button.setEnabled(not busy)
+
     # ------------------------------------------------------------------
     # 配置文件读写
     # ------------------------------------------------------------------
@@ -181,14 +195,15 @@ class BankManagementDialog(QDialog):
     def _read_banks():
         if not os.path.exists(BANK_LIST_CONFIG):
             return []
-        with open(BANK_LIST_CONFIG, 'r', encoding='utf-8') as f:
-            return [line.strip() for line in f if line.strip()]
+        with _BANKS_LOCK:
+            with open(BANK_LIST_CONFIG, 'r', encoding='utf-8') as f:
+                return [line.strip() for line in f if line.strip()]
 
     @staticmethod
     def _write_banks(banks):
         os.makedirs(os.path.dirname(BANK_LIST_CONFIG), exist_ok=True)
-        with open(BANK_LIST_CONFIG, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(banks))
+        with _BANKS_LOCK:
+            atomic_write_text(BANK_LIST_CONFIG, '\n'.join(banks))
 
     @staticmethod
     def _ico_path(bank_name):
@@ -242,6 +257,9 @@ class BankManagementDialog(QDialog):
     # ------------------------------------------------------------------
     def _add_bank(self):
         """添加银行信息并转换图标"""
+        if self._busy:
+            _box(self, QMessageBox.Information, "请稍候", "图标正在转换，请等待完成。").exec_()
+            return
         png_path = self.png_edit.text().strip()
         bank_name = self.name_edit.text().strip()
 
@@ -264,35 +282,47 @@ class BankManagementDialog(QDialog):
 
         self.log_text.clear()
         self.log_text.appendPlainText(f"开始处理银行信息: {bank_name}")
-        self.add_button.setEnabled(False)
+        self._set_busy(True)
         threading.Thread(target=self._add_bank_worker, args=(png_path, bank_name), daemon=True).start()
 
     def _add_bank_worker(self, png_path, bank_name):
+        temp_ico = None
         try:
             os.makedirs(BANK_PICS_DIR, exist_ok=True)
             ico_path = self._ico_path(bank_name)
             self._log(f"输出路径: {ico_path}")
+            # 先写唯一临时 ico；旧 ico 存在不能作为“本次转换成功”的证据。
+            temp_ico = os.path.join(BANK_PICS_DIR, f".{bank_name}.{uuid.uuid4().hex}.tmp.ico")
 
-            success, error_message = self._convert_icon(png_path, ico_path)
+            success, error_message = self._convert_icon(png_path, temp_ico)
             if not success:
                 if error_message:
                     self._log(f"错误详情: {error_message}")
                 self.sig_add_done.emit(False, "")
                 return
+            os.replace(temp_ico, ico_path)
+            temp_ico = None
 
             # 更新银行列表配置（新银行才追加）
-            bank_list = self._read_banks()
-            if bank_name not in bank_list:
-                bank_list.append(bank_name)
-                self._write_banks(bank_list)
-                self._log(f"\n银行列表已更新，当前包含 {len(bank_list)} 个银行")
-            else:
-                self._log("\n银行名称已存在于配置中，已更新图标")
+            with _BANKS_LOCK:
+                bank_list = self._read_banks()
+                if bank_name not in bank_list:
+                    bank_list.append(bank_name)
+                    self._write_banks(bank_list)
+                    self._log(f"\n银行列表已更新，当前包含 {len(bank_list)} 个银行")
+                else:
+                    self._log("\n银行名称已存在于配置中，已更新图标")
             self.sig_add_done.emit(True, "")
         except Exception as e:
             self._log(f"\n[ERR] 处理出错: {str(e)}")
             self._log(f"异常栈: {traceback.format_exc()}")
             self.sig_add_done.emit(False, str(e))
+        finally:
+            if temp_ico and os.path.exists(temp_ico):
+                try:
+                    os.remove(temp_ico)
+                except OSError:
+                    pass
 
     def _load_converter(self):
         """尝试导入 icon_converter（只尝试一次）"""
@@ -326,10 +356,10 @@ class BankManagementDialog(QDialog):
         module = self._load_converter()
         if module is not None:
             try:
-                module.convert_png_to_ico(png_path, ico_path, size=32)
-                if os.path.exists(ico_path):
+                converted = module.convert_png_to_ico(png_path, ico_path, size=32)
+                if converted and os.path.exists(ico_path) and os.path.getsize(ico_path) > 0:
                     return True, ""
-                error_message = "转换模块未生成ICO文件"
+                error_message = "转换模块返回失败或未生成有效ICO文件"
             except Exception as e:
                 error_message = f"模块转换失败: {str(e)}"
                 self._log(error_message)
@@ -361,7 +391,7 @@ class BankManagementDialog(QDialog):
         return False, error_message
 
     def _on_add_done(self, success, exc_message):
-        self.add_button.setEnabled(True)
+        self._set_busy(False)
         if success:
             self._log("\n✓ 银行添加/更新成功！")
             self._load_bank_list()
@@ -378,6 +408,9 @@ class BankManagementDialog(QDialog):
     # ------------------------------------------------------------------
     def _modify_bank(self):
         """修改选中的银行名称"""
+        if self._busy:
+            _box(self, QMessageBox.Information, "请稍候", "图标正在转换，请等待完成。").exec_()
+            return
         if not self.selected_bank:
             _box(self, QMessageBox.Critical, "错误", "请先从列表中选择要修改的银行").exec_()
             return
@@ -393,22 +426,41 @@ class BankManagementDialog(QDialog):
             return
 
         try:
-            bank_list = self._read_banks()
-            if new_name in bank_list:
-                _box(self, QMessageBox.Critical, "错误", f"银行名称 '{new_name}' 已存在").exec_()
-                return
-            if self.selected_bank not in bank_list:
-                self._log(f"银行 '{self.selected_bank}' 不在配置文件中")
-                _box(self, QMessageBox.Critical, "错误", "银行不存在").exec_()
-                return
+            with _BANKS_LOCK:
+                bank_list = self._read_banks()
+                if new_name in bank_list:
+                    _box(self, QMessageBox.Critical, "错误", f"银行名称 '{new_name}' 已存在").exec_()
+                    return
+                if self.selected_bank not in bank_list:
+                    self._log(f"银行 '{self.selected_bank}' 不在配置文件中")
+                    _box(self, QMessageBox.Critical, "错误", "银行不存在").exec_()
+                    return
+                bank_list[bank_list.index(self.selected_bank)] = new_name
+                self._write_banks(bank_list)
 
-            bank_list[bank_list.index(self.selected_bank)] = new_name
-            self._write_banks(bank_list)
-
-            old_ico, new_ico = self._ico_path(self.selected_bank), self._ico_path(new_name)
-            if os.path.exists(old_ico):
-                os.replace(old_ico, new_ico)
-                self._log(f"Logo文件已从 {self.selected_bank}.ico 重命名为 {new_name}.ico")
+            # 可确定的关联资源同步改名：ico/png Logo 与 template 根目录的标准模板。
+            old_bank = self.selected_bank
+            for ext in ('.ico', '.png'):
+                old_asset = os.path.join(BANK_PICS_DIR, f"{old_bank}{ext}")
+                new_asset = os.path.join(BANK_PICS_DIR, f"{new_name}{ext}")
+                if os.path.exists(old_asset) and not os.path.exists(new_asset):
+                    os.replace(old_asset, new_asset)
+                    self._log(f"Logo文件已重命名: {old_bank}{ext} -> {new_name}{ext}")
+            for ext in ('.docx', '.xlsx'):
+                old_tpl = os.path.join(base_dir, 'template', f"{old_bank}_简历模板{ext}")
+                new_tpl = os.path.join(base_dir, 'template', f"{new_name}_简历模板{ext}")
+                if os.path.exists(old_tpl) and not os.path.exists(new_tpl):
+                    os.replace(old_tpl, new_tpl)
+                    self._log(f"模板文件已重命名: {old_bank}_简历模板{ext} -> {new_name}_简历模板{ext}")
+            # 旧目录/别名模板：解析到实际路径后移动到新的标准命名，避免新名无模板。
+            old_any = resolve_bank_template(os.path.join(base_dir, 'template'), old_bank)
+            if old_any and os.path.exists(old_any):
+                ext = os.path.splitext(old_any)[1]
+                new_any = os.path.join(base_dir, 'template', f"{new_name}_简历模板{ext}")
+                if not os.path.exists(new_any):
+                    os.replace(old_any, new_any)
+                    self._log(f"历史命名模板已移动: {os.path.basename(old_any)} -> {os.path.basename(new_any)}")
+            self._log("提示: 若有未被解析到的其他别名模板，请手工同步。")
 
             self._log(f"银行 '{self.selected_bank}' 已成功修改为 '{new_name}'")
             _box(self, QMessageBox.Information, "成功", "银行名称修改成功").exec_()
@@ -421,6 +473,9 @@ class BankManagementDialog(QDialog):
 
     def _delete_bank(self):
         """删除选中的银行"""
+        if self._busy:
+            _box(self, QMessageBox.Information, "请稍候", "图标正在转换，请等待完成。").exec_()
+            return
         if not self.selected_bank:
             _box(self, QMessageBox.Critical, "错误", "请先从列表中选择要删除的银行").exec_()
             return
@@ -430,19 +485,21 @@ class BankManagementDialog(QDialog):
             return
 
         try:
-            bank_list = self._read_banks()
-            if self.selected_bank not in bank_list:
-                self._log(f"银行 '{self.selected_bank}' 不在配置文件中")
-                _box(self, QMessageBox.Critical, "错误", "银行不存在").exec_()
-                return
+            with _BANKS_LOCK:
+                bank_list = self._read_banks()
+                if self.selected_bank not in bank_list:
+                    self._log(f"银行 '{self.selected_bank}' 不在配置文件中")
+                    _box(self, QMessageBox.Critical, "错误", "银行不存在").exec_()
+                    return
+                bank_list.remove(self.selected_bank)
+                self._write_banks(bank_list)
 
-            bank_list.remove(self.selected_bank)
-            self._write_banks(bank_list)
-
-            ico_path = self._ico_path(self.selected_bank)
-            if os.path.exists(ico_path):
-                os.remove(ico_path)
-                self._log(f"Logo文件 {self.selected_bank}.ico 已删除")
+            for ext in ('.ico', '.png'):
+                asset_path = os.path.join(BANK_PICS_DIR, f"{self.selected_bank}{ext}")
+                if os.path.exists(asset_path):
+                    os.remove(asset_path)
+                    self._log(f"Logo文件 {self.selected_bank}{ext} 已删除")
+            self._log("提示: 模板文件不会随银行删除；如确认不再使用，请手工归档/删除对应模板。")
 
             self._log(f"银行 '{self.selected_bank}' 已成功从配置文件中删除")
             deleted = self.selected_bank
@@ -460,7 +517,15 @@ class BankManagementDialog(QDialog):
     # ------------------------------------------------------------------
     # 关闭：写刷新标志（与原版一致），无论按钮 / 窗口关闭 / Esc 都会经过 done()
     # ------------------------------------------------------------------
+    def reject(self):
+        if self._busy:
+            _box(self, QMessageBox.Information, "请稍候", "图标正在转换，请等待完成后再关闭。").exec_()
+            return
+        super().reject()
+
     def done(self, result):
+        if self._busy:
+            return
         flag_path = os.path.join(base_dir, 'config', 'refresh_bank_list.flag')
         try:
             os.makedirs(os.path.dirname(flag_path), exist_ok=True)

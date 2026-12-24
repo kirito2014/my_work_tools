@@ -2,7 +2,6 @@
 # 首先导入核心模块，确保sys始终可用
 import sys
 import os
-import pandas as pd
 import re
 import json
 from datetime import datetime,timedelta
@@ -103,6 +102,19 @@ def parse_date(date_str, is_graduation=False):
     except:
         return None
 
+
+def parse_end_date(date_str):
+    """解析结束时间：只有字面“至今”才是进行中；空值/非法值返回 None。
+
+    旧代码用 ``parse_date(end) or datetime.now()``，会把缺失/写错的结束
+    时间也当成“至今”，既漏报脏数据又容易误报重叠。
+    """
+    text = str(date_str or "").strip()
+    if text == "至今":
+        return datetime.now()
+    return parse_date(text)
+
+
 def validate_work_experience(work_exp):
     """校验工作经历"""
     errors = []
@@ -116,9 +128,15 @@ def validate_work_experience(work_exp):
         start = parse_date(exp["StartTime"])
         end = parse_date(exp["EndTime"])
         
-        # 格式有效性校验
-        if not start and str(exp["StartTime"]).strip() not in ["", "至今"]:
-            errors.append(f"【一般】工作经历第{idx}段开始时间格式错误：{exp['StartTime']}")
+        # 开始必须存在且可解析；结束必须为可解析日期或明确“至今”。
+        start_text = str(exp.get("StartTime", "")).strip()
+        end_text = str(exp.get("EndTime", "")).strip()
+        if not start and start_text != "至今":
+            errors.append(f"【重要】工作经历第{idx}段开始时间缺失或格式错误：{exp.get('StartTime', '')}")
+        if not end_text:
+            errors.append(f"【重要】工作经历第{idx}段结束时间缺失")
+        elif end_text != "至今" and not parse_date(end_text):
+            errors.append(f"【重要】工作经历第{idx}段结束时间格式错误：{exp.get('EndTime', '')}")
         
         # 时间顺序校验（当两个日期都有效时）
         if start and end and start > end:
@@ -142,9 +160,14 @@ def validate_project_experience(proj_exp, work_exp):
         start = parse_date(proj["StartTime"])
         end = parse_date(proj["EndTime"])
         
-        # 格式有效性校验
-        if not start and str(proj["StartTime"]).strip() not in ["", "至今"]:
-            errors.append(f"【一般】项目经历第{idx}段开始时间格式错误：{proj['StartTime']}")
+        start_text = str(proj.get("StartTime", "")).strip()
+        end_text = str(proj.get("EndTime", "")).strip()
+        if not start and start_text != "至今":
+            errors.append(f"【重要】项目经历第{idx}段开始时间缺失或格式错误：{proj.get('StartTime', '')}")
+        if not end_text:
+            errors.append(f"【重要】项目经历第{idx}段结束时间缺失")
+        elif end_text != "至今" and not parse_date(end_text):
+            errors.append(f"【重要】项目经历第{idx}段结束时间格式错误：{proj.get('EndTime', '')}")
         
         # 时间顺序校验
         if start and end and start > end:
@@ -152,7 +175,10 @@ def validate_project_experience(proj_exp, work_exp):
         
         # 精确化时间处理
         start = parse_date(proj["StartTime"])
-        end = parse_date(proj["EndTime"]) or datetime.now()
+        end = parse_end_date(proj["EndTime"])
+        # 开始非法无法比较时应跳过，不能让 None <= datetime 抛 TypeError。
+        if not start or not end:
+            continue
         current_company = proj.get("CompanyName", "未知公司").strip()
         
         # 标准化项目名称（去除空格和特殊字符）
@@ -160,8 +186,7 @@ def validate_project_experience(proj_exp, work_exp):
         
         if project_name in project_map:
             for record in project_map[project_name]:
-                company, s, e = record
-                e = e or datetime.now()  # 处理历史记录的"至今"
+                company, s, e = record[:3]
                 
                 # 精确时间重叠判断（包含边界）
                 overlap_condition = (
@@ -200,13 +225,14 @@ def validate_cross_work_projects(work_exp, proj_exp):
     work_periods = []
     for work in work_exp:
         start = parse_date(work["StartTime"])
-        end = parse_date(work["EndTime"]) or datetime.now()
+        end_text = str(work.get("EndTime", "")).strip()
+        end = parse_end_date(end_text)
         if not start or not end:
             continue
         work_periods.append({
             "company": work["CompanyName"].strip(),
             "start": (start.year, start.month),
-            "end": (end.year, end.month) if end != datetime.now() else (9999, 12)
+            "end": (9999, 12) if end_text == "至今" else (end.year, end.month)
         })
     
     # 按开始时间升序排列工作经历
@@ -215,24 +241,30 @@ def validate_cross_work_projects(work_exp, proj_exp):
     # 校验每个项目
     for proj in proj_exp:
         proj_start = parse_date(proj["StartTime"])
-        proj_end = parse_date(proj["EndTime"]) or datetime.now()
+        proj_end_text = str(proj.get("EndTime", "")).strip()
+        proj_end = parse_end_date(proj_end_text)
         company = proj.get("CompanyName", "").strip()
         if not proj_start or not proj_end:
             continue
         
         proj_start_tuple = (proj_start.year, proj_start.month)
-        proj_end_tuple = (proj_end.year, proj_end.month) if proj_end != datetime.now() else (9999, 12)
+        proj_end_tuple = (9999, 12) if proj_end_text == "至今" else (proj_end.year, proj_end.month)
         
-        # 查找项目开始时间所属的工作经历（使用左闭右开区间）
+        # 工作经历结束月仍属于该段任职，因此使用闭区间（含最后一个月）。
         matched_work = None
         for work in work_periods:
-            if work['start'] <= proj_start_tuple < work['end']:  # 修改为左闭右开区间
+            if work['start'] <= proj_start_tuple <= work['end']:
                 matched_work = work
                 break
         
         if not matched_work:
             errors.append(f"【警告】游离项目：{proj['ProjectName']} 未匹配任何工作经历")
             continue
+        if company and company != matched_work['company']:
+            errors.append(
+                f"【警告】项目所属公司与工作经历不一致：{proj['ProjectName']} "
+                f"填写为“{company}”，匹配到的工作经历为“{matched_work['company']}”"
+            )
         
         # 检查时间越界或跨公司
         error_parts = []
@@ -246,7 +278,7 @@ def validate_cross_work_projects(work_exp, proj_exp):
             for work in work_periods:
                 if work is matched_work:
                     continue
-                if work['start'] <= proj_end_tuple < work['end']:  # 同样使用左闭右开区间
+                if work['start'] <= proj_end_tuple <= work['end']:
                     cross_work = work
                     break
             if cross_work:
@@ -302,7 +334,8 @@ def validate_work_period_overlap(work_exp):
     # 转换时间段为日期对象
     for idx, exp in enumerate(work_exp, 1):
         start = parse_date(exp["StartTime"])
-        end = parse_date(exp["EndTime"]) or datetime.now()
+        ongoing = str(exp.get("EndTime", "")).strip() == "至今"
+        end = parse_end_date(exp.get("EndTime", ""))
         
         if not start or not end:
             continue
@@ -311,14 +344,15 @@ def validate_work_period_overlap(work_exp):
             idx,
             start,
             end,
-            exp["CompanyName"]
+            exp["CompanyName"],
+            ongoing
         ))
     
     # 双重循环检测实际重叠
     for i in range(len(periods)):
         for j in range(i+1, len(periods)):
-            idx_a, s_a, e_a, name_a = periods[i]
-            idx_b, s_b, e_b, name_b = periods[j]
+            idx_a, s_a, e_a, name_a, ongoing_a = periods[i]
+            idx_b, s_b, e_b, name_b, ongoing_b = periods[j]
             
             # 排除边界衔接的情况（前一段的结束=后一段的开始）
             if e_a == s_b or e_b == s_a:
@@ -327,15 +361,14 @@ def validate_work_period_overlap(work_exp):
             # 判断核心重叠逻辑（直接使用日期对象）
             if has_overlap(s_a, e_a, s_b, e_b):
                 # 转换回可读格式
-                fmt = lambda d: d.strftime("%Y/%m") if d != datetime.now() else "至今"
                 overlap_start = max(s_a, s_b)
                 overlap_end = min(e_a, e_b)
                 
                 error_msg = (
                     f"【重要】工作经历时间段冲突：\n"
-                    f"➤ 第{idx_a}段 {name_a} ({fmt(s_a)}~{fmt(e_a)})\n"
-                    f"➤ 第{idx_b}段 {name_b} ({fmt(s_b)}~{fmt(e_b)})\n"
-                    f"重叠时段：{fmt(overlap_start)}～{fmt(overlap_end)}"
+                    f"➤ 第{idx_a}段 {name_a} ({s_a.strftime('%Y/%m')}~{'至今' if ongoing_a else e_a.strftime('%Y/%m')})\n"
+                    f"➤ 第{idx_b}段 {name_b} ({s_b.strftime('%Y/%m')}~{'至今' if ongoing_b else e_b.strftime('%Y/%m')})\n"
+                    f"重叠时段：{overlap_start.strftime('%Y/%m')}～{overlap_end.strftime('%Y/%m')}"
                 )
                 errors.append(error_msg)
     
@@ -349,7 +382,8 @@ def validate_proj_period_overlap(prj_exp):
     # 转换时间段为日期对象
     for idx, exp in enumerate(prj_exp, 1):
         start = parse_date(exp["StartTime"])
-        end = parse_date(exp["EndTime"]) or datetime.now()
+        ongoing = str(exp.get("EndTime", "")).strip() == "至今"
+        end = parse_end_date(exp.get("EndTime", ""))
         
         if not start or not end:
             continue
@@ -358,14 +392,15 @@ def validate_proj_period_overlap(prj_exp):
             idx,
             start,
             end,
-            exp["ProjectName"]
+            exp["ProjectName"],
+            ongoing
         ))
     
     # 双重循环检测实际重叠
     for i in range(len(periods)):
         for j in range(i+1, len(periods)):
-            idx_a, s_a, e_a, name_a = periods[i]
-            idx_b, s_b, e_b, name_b = periods[j]
+            idx_a, s_a, e_a, name_a, ongoing_a = periods[i]
+            idx_b, s_b, e_b, name_b, ongoing_b = periods[j]
             
             # 排除边界衔接的情况（前一段的结束=后一段的开始）
             if e_a == s_b or e_b == s_a:
@@ -374,15 +409,14 @@ def validate_proj_period_overlap(prj_exp):
             # 判断核心重叠逻辑（直接使用日期对象）
             if has_overlap(s_a, e_a, s_b, e_b):
                 # 转换回可读格式
-                fmt = lambda d: d.strftime("%Y/%m") if d != datetime.now() else "至今"
                 overlap_start = max(s_a, s_b)
                 overlap_end = min(e_a, e_b)
                 
                 error_msg = (
                     f"【重要】项目经历时间段冲突：\n"
-                    f"➤ 第{idx_a}段 {name_a} ({fmt(s_a)}~{fmt(e_a)})\n"
-                    f"➤ 第{idx_b}段 {name_b} ({fmt(s_b)}~{fmt(e_b)})\n"
-                    f"重叠时段：{fmt(overlap_start)}～{fmt(overlap_end)}"
+                    f"➤ 第{idx_a}段 {name_a} ({s_a.strftime('%Y/%m')}~{'至今' if ongoing_a else e_a.strftime('%Y/%m')})\n"
+                    f"➤ 第{idx_b}段 {name_b} ({s_b.strftime('%Y/%m')}~{'至今' if ongoing_b else e_b.strftime('%Y/%m')})\n"
+                    f"重叠时段：{overlap_start.strftime('%Y/%m')}～{overlap_end.strftime('%Y/%m')}"
                 )
                 errors.append(error_msg)
     
@@ -503,7 +537,7 @@ def validate_work_years(person_data, work_exp, proj_exp):
         errors.append("【重要】最早工作日期早于毕业时间")
 
     # 项目开始日期早于最早工作开始日期
-    if earliest_proj > earliest_work:
+    if earliest_proj < earliest_work:
         errors.append("【重要】最早项目开始日期早于最早工作开始日期")
 
     # 年限不符
@@ -516,102 +550,122 @@ def validate_work_years(person_data, work_exp, proj_exp):
     return errors
 
 
-def generate_check_results(data_source):
-    """生成校验结果"""
+def validate_resume_data(data_source, cancel_event=None):
+    """纯函数校验：返回有错误的 [{"人员名称", "校验结果"}]，不读写文件/不退出进程。
+
+    cancel_event（threading.Event 接口）在每个人开始前检查；取消时抛
+    InterruptedError，让 GUI 可停止正在校验的多人大 JSON。CLI/旧调用不传即可。
+    """
     results = []
-    
+    if not isinstance(data_source, dict):
+        raise TypeError("简历数据顶层必须是 {姓名: 人员数据} 字典")
     for person_name, person_data in data_source.items():
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("校验已取消")
         errors = []
-        
-        # 基本信息校验
-        errors += validate_education(person_data)
-        #errors += validate_work_years(person_data, person_data["WorkExperience"])
-        errors += validate_work_years(person_data, person_data["WorkExperience"], person_data["ProjectExperience"])
-        
-        # 工作经历校验
-        errors += validate_work_experience(person_data["WorkExperience"])
-        
-        # 项目经历校验
-        errors += validate_project_experience(
-            person_data["ProjectExperience"],
-            person_data["WorkExperience"]
-        )
-        
-        # 去重并生成结果
+        try:
+            if not isinstance(person_data, dict):
+                raise TypeError("人员数据不是字典")
+            errors += validate_education(person_data)
+            # 缺少经历字段时给出明确校验项，而不是整个校验进程崩溃。
+            work_exp = person_data.get("WorkExperience")
+            proj_exp = person_data.get("ProjectExperience")
+            if not isinstance(work_exp, list):
+                errors.append("【重要】缺少工作经历列表 WorkExperience 或格式错误")
+                work_exp = []
+            if not isinstance(proj_exp, list):
+                errors.append("【重要】缺少项目经历列表 ProjectExperience 或格式错误")
+                proj_exp = []
+            errors += validate_work_years(person_data, work_exp, proj_exp)
+            errors += validate_work_experience(work_exp)
+            errors += validate_project_experience(proj_exp, work_exp)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            errors.append(f"【严重】校验过程异常：{type(exc).__name__}: {exc}")
         if errors:
+            # dict.fromkeys 保序去重，避免 set 让错误日志顺序不稳定。
             results.append({
                 "人员名称": person_name,
-                "校验结果": "\n".join(list(set(errors)))
+                "校验结果": "\n".join(dict.fromkeys(str(e) for e in errors if e)),
             })
-    
-    return pd.DataFrame(results)
+    return results
+
+
+def generate_check_results(data_source):
+    """生成校验结果行列表（不依赖 pandas，GUI/CLI 用 openpyxl 写 xlsx）。"""
+    return validate_resume_data(data_source)
 
 def main():
-    # 创建一个ArgumentParser对象
+    """命令行校验入口：JSON/Excel 输入，openpyxl 写结果，无 pandas 依赖。"""
     parser = argparse.ArgumentParser()
-    # 添加一个参数，用于指定输入的JSON文件路径
     parser.add_argument("--json", help="输入的JSON文件路径")
-    # 添加一个参数，用于指定输入的Excel文件路径
     parser.add_argument("--excel", help="输入的Excel文件路径")
-    # 添加一个参数，用于指定输出的Excel文件路径
     parser.add_argument("--output", help="输出的Excel文件路径")
-    # 添加一个参数，用于指定是否追加模式
     parser.add_argument("--append", action="store_true", help="是否以追加模式写入Excel文件")
-    # 解析参数
     args = parser.parse_args()
-    
-    # 如果指定了--json参数
+
     if args.json:
-        # 打开JSON文件，并读取数据
         with open(args.json, 'r', encoding='utf-8') as f:
             data = json.load(f)
-    # 如果指定了--excel参数
     elif args.excel:
-        # 调用ej.process_excel_to_json函数，将Excel文件转换为JSON数据
+        if not hasattr(ej, "process_excel_to_json"):
+            print("当前打包/环境未启用 Excel 校验输入（缺少旧 pandas 转换模块），请改用 --json。")
+            return 1
         data = ej.process_excel_to_json(args.excel)
-    # 如果没有指定--json或--excel参数
     else:
-        # 打印提示信息
         print("必须指定--json或--excel参数")
-        # 返回
-        return
-    
-    # 调用generate_check_results函数，生成校验结果
-    df = generate_check_results(data)
-    
-    # 确定输出文件路径
+        return 1
+
+    rows = generate_check_results(data)
     if args.output:
         output_file = args.output
-        # 确保输出目录存在
         output_dir = os.path.dirname(output_file)
         if output_dir and not os.path.exists(output_dir):
             os.makedirs(output_dir)
     else:
-        # 默认输出路径为项目根目录的output\checkExcel
         output_dir = os.path.join(os.getcwd(), "output", "checkExcel")
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
+        os.makedirs(output_dir, exist_ok=True)
         output_file = os.path.join(output_dir, "check_result.xlsx")
-    
-    # 检查是否需要追加模式
+
+    headers = ["校验序号", "人员名称", "校验结果"]
+    existing_rows = []
     if args.append and os.path.exists(output_file):
-        # 读取现有文件
-        existing_df = pd.read_excel(output_file, index_col=None)
-        # 移除可能存在的校验序号列
-        if '校验序号' in existing_df.columns:
-            existing_df = existing_df.drop('校验序号', axis=1)
-        # 合并数据
-        combined_df = pd.concat([existing_df, df], ignore_index=True)
-        # 保存合并后的数据
-        with pd.ExcelWriter(output_file) as writer:
-            combined_df.to_excel(writer, sheet_name="校验结果", index=True, index_label="校验序号")
-    else:
-        # 首次创建或覆盖模式
-        with pd.ExcelWriter(output_file) as writer:
-            df.to_excel(writer, sheet_name="校验结果", index=True, index_label="校验序号")
-    
-    # 打印提示信息
+        try:
+            from openpyxl import load_workbook
+            wb = load_workbook(output_file, read_only=True, data_only=True)
+            try:
+                ws = wb.active
+                values = [list(row) for row in ws.iter_rows(values_only=True)]
+            finally:
+                wb.close()
+            if values and values[0][:3] == headers:
+                existing_rows = values[1:]
+        except Exception as exc:
+            print(f"读取已有校验结果失败，将不追加旧数据: {exc}")
+
+    try:
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "校验结果"
+        ws.append(headers)
+        serial = 1
+        for old in existing_rows:
+            if any(cell is not None for cell in old[:3]):
+                ws.append([serial, old[1] if len(old) > 1 else "", old[2] if len(old) > 2 else ""])
+                serial += 1
+        for row in rows:
+            ws.append([serial, row.get("人员名称", ""), row.get("校验结果", "")])
+            serial += 1
+        wb.save(output_file)
+        wb.close()
+    except Exception as exc:
+        print(f"保存校验结果失败: {exc}")
+        return 1
     print(f"校验结果已保存至 {output_file}")
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

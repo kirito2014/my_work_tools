@@ -9,6 +9,8 @@ import glob
 import logging
 import gc
 import datetime
+import time
+import uuid
 from typing import List, Dict, Tuple
 import psutil
 
@@ -76,15 +78,18 @@ class DocumentMerger:
         """
         try:
             basename = os.path.splitext(filename)[0]
-            parts = basename.split('_')
-            
-            if len(parts) >= 3:
-                bank_name = parts[0]
-                person_name = parts[1]
-                date_str = parts[2]
-                return bank_name, person_name, date_str
-            else:
+            # 从右侧取日期；银行名/姓名自身含下划线时仍保持各自完整。
+            rest, sep, date_str = basename.rpartition('_')
+            if not sep or len(date_str) != 8 or not date_str.isdigit():
                 return "", "", ""
+            marker = "人员简历_"
+            if marker in rest:
+                bank_name, person_name = rest.split(marker, 1)
+                return bank_name + "人员简历", person_name, date_str
+            parts = rest.rsplit('_', 1)
+            if len(parts) == 2:
+                return parts[0], parts[1], date_str
+            return "", "", ""
         except Exception:
             return "", "", ""
     
@@ -200,6 +205,8 @@ class DocumentMerger:
                             word.Visible = False
                             word.DisplayAlerts = False
                             word.ScreenUpdating = False
+                            # 重连后必须重建目标文档，旧 merged_doc 属于已经丢失的连接。
+                            merged_doc = word.Documents.Add()
                         
                         # 插入文件
                         word.Selection.InsertFile(file_path)
@@ -244,7 +251,8 @@ class DocumentMerger:
                     self.logger.error(f"临时保存也失败: {str(temp_error)}")
                     return False
             
-            return success_count > 0
+            # 只有输入文件全部成功插入才算该银行合并成功；部分结果不能报成功。
+            return success_count == len(file_list)
             
         except Exception as e:
             self.logger.error(f"win32com合并失败: {str(e)}")
@@ -301,7 +309,7 @@ class DocumentMerger:
             
             composer.save(output_path)
             self.logger.info(f"docxcompose合并完成: 成功 {success_count}/{len(file_list)} 个文件")
-            return success_count > 0
+            return success_count == len(file_list)
             
         except Exception as e:
             self.logger.error(f"docxcompose合并失败: {str(e)}")
@@ -330,7 +338,8 @@ class DocumentMerger:
             self.logger.warning("没有找到符合条件的文件")
             return {"status": "no_files", "details": {}}
         
-        # 确定合并方法
+        # 确定合并方法（保留“自动选择”标记，不能先把 None 变成 bool）
+        auto_select = use_win32com is None
         if use_win32com is None:
             use_win32com = self.win32_available
         else:
@@ -346,7 +355,7 @@ class DocumentMerger:
             self.logger.info(f"处理银行: {bank_name}, 文件数: {len(file_list)}")
             
             # 智能选择合并方法
-            if use_win32com is None:
+            if auto_select:
                 merge_strategy = self.smart_merge_selection(file_list, bank_name)
                 use_win32com_local = (merge_strategy == 'win32com')
             else:
@@ -359,27 +368,36 @@ class DocumentMerger:
             output_filename = self.get_output_filename(bank_name, target_date)
             output_path = os.path.join(output_folder, output_filename)
             
-            # 清理已存在的文件
-            self.cleanup_existing_file(output_path)
-            
             # 按文件名排序
             file_list.sort()
-            
+
+            # 先写唯一临时文件，成功后再替换旧成果，失败不清掉旧文件。
+            attempt_path = output_path + f".{uuid.uuid4().hex}.building.docx"
+            self.cleanup_existing_file(attempt_path)
+            actual_method = "win32com" if use_win32com_local else "docxcompose"
             # 执行合并（带降级策略）
             if use_win32com_local:
-                success = self.merge_with_win32com(file_list, output_path)
+                success = self.merge_with_win32com(file_list, attempt_path)
                 if not success:
                     self.logger.info("win32com合并失败，降级使用docxcompose")
-                    success = self.merge_with_docxcompose(file_list, output_path)
+                    self.cleanup_existing_file(attempt_path)
+                    actual_method = "docxcompose"
+                    success = self.merge_with_docxcompose(file_list, attempt_path)
             else:
-                success = self.merge_with_docxcompose(file_list, output_path)
+                success = self.merge_with_docxcompose(file_list, attempt_path)
+
+            if success and os.path.isfile(attempt_path) and os.path.getsize(attempt_path) > 0:
+                os.replace(attempt_path, output_path)
+            else:
+                success = False
+                self.cleanup_existing_file(attempt_path)
             
             # 记录结果
             results[bank_name] = {
                 "input_files": len(file_list),
                 "output_path": output_path,
                 "success": success,
-                "method": merge_method
+                "method": actual_method
             }
             
             if success:
@@ -445,20 +463,10 @@ class DocumentMerger:
             gc.collect()
     def cleanup_word_processes(self):
         """清理Word进程"""
-        try:
-            import subprocess
-            # 在Windows上强制结束Word进程
-            if os.name == 'nt':
-                subprocess.run(['taskkill', '/f', '/im', 'winword.exe'], 
-                            capture_output=True, timeout=10)
-            # 在macOS/Linux上
-            else:
-                subprocess.run(['pkill', '-f', 'Microsoft Word'], 
-                            capture_output=True, timeout=10)
-            time.sleep(2)  # 等待进程完全结束
-            self.logger.info("✓ 已清理Word进程")
-        except Exception as e:
-            self.logger.debug(f"清理Word进程时出现警告: {str(e)}")
+        # 安全修复：全局强杀 taskkill /im winword.exe 会关闭用户未保存文档。
+        # 此后只允许 safe_cleanup_word 关闭本合并器创建的 COM 实例。
+        self.logger.debug("已禁用全局 Word 进程强杀；只清理本合并器创建的 COM 实例")
+        return
 
     def safe_cleanup_word(self, word_app, document):
         """安全清理Word资源"""

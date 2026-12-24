@@ -82,23 +82,8 @@ def convert_png_to_ico(png_path, ico_path=None, size=64):
             
         except Exception as pil_error:
             print(f"PIL处理失败: {str(pil_error)}")
-            print("尝试创建基本ICO文件...")
-            
-            # 创建简单的占位图像
-            img = Image.new('RGBA', (size, size), (255, 255, 255, 0))
-            draw = ImageDraw.Draw(img)
-            
-            # 绘制一个简单的框作为占位符
-            draw.rectangle([10, 10, size-10, size-10], outline=(0, 0, 0, 255), width=2)
-            
-            # 保存为ICO
-            img.save(ico_path, format='ICO', sizes=[(size, size)])
-            
-            print(f"[OK] 创建了占位ICO文件: {os.path.basename(ico_path)}")
-            print("  警告: 无法正常处理图像文件")
-            print("  建议: 检查图像文件是否损坏或格式正确")
-            
-            return True
+            # 不能用空白占位图冒充转换成功；交回调用方决定是否降级/报错。
+            return False
                 
     except Exception as e:
         print(f"[ERR] 转换失败: {str(e)}")

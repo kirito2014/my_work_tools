@@ -15,13 +15,15 @@
 import os
 import sys
 import json
+import shutil
 import subprocess
 import threading
 import logging
 import socket
 import webbrowser
 import traceback
-from collections import deque
+import tempfile
+from collections import deque, Counter
 from concurrent.futures import Future
 from datetime import datetime
 
@@ -36,7 +38,37 @@ if getattr(sys, 'frozen', False):
     sys.path.append(sys._MEIPASS)
 else:
     base_dir = os.path.dirname(os.path.abspath(__file__))
+    # 后端模块（excel_2_info_json、批渲染、update_specific_jsons 等）大量使用
+    # 相对 "output"/"template" 路径；统一到应用目录，避免从项目外启动时读写裂开。
+    os.chdir(base_dir)
 sys.path.append(base_dir)
+
+
+def _seed_portable_data():
+    """单文件打包时把内嵌的初始配置/模板/资源复制到可写应用目录（只补缺失项）。
+
+    PyInstaller onefile 的 datas 位于 sys._MEIPASS；银行配置、selected_list 等
+    需要写回 exe 旁，因此不能在只读临时目录直接工作。已有用户文件绝不覆盖。
+    """
+    if not getattr(sys, 'frozen', False):
+        return
+    bundle_dir = getattr(sys, '_MEIPASS', None)
+    if not bundle_dir or os.path.normcase(os.path.abspath(bundle_dir)) == os.path.normcase(os.path.abspath(base_dir)):
+        return
+    for name in ('config', 'template', 'resources'):
+        source_root = os.path.join(bundle_dir, name)
+        target_root = os.path.join(base_dir, name)
+        if not os.path.isdir(source_root):
+            continue
+        for root, _dirs, files in os.walk(source_root):
+            rel = os.path.relpath(root, source_root)
+            dest_dir = target_root if rel == '.' else os.path.join(target_root, rel)
+            os.makedirs(dest_dir, exist_ok=True)
+            for filename in files:
+                src = os.path.join(root, filename)
+                dst = os.path.join(dest_dir, filename)
+                if not os.path.exists(dst):
+                    shutil.copy2(src, dst)
 
 # ======================================================================
 # PyQt5
@@ -60,6 +92,16 @@ try:
     from PIL import Image
 except ImportError:
     Image = None
+
+from package.utils.safety import (
+    atomic_write_json,
+    atomic_write_text,
+    normalize_emp_no,
+    normalize_emp_nos,
+    parse_employee_text,
+    is_valid_docx,
+)
+from package.utils.template_resolver import resolve_bank_template
 
 # ======================================================================
 # 线程 <-> UI 桥接、消息框、文件对话框
@@ -262,8 +304,9 @@ def _load_backend():
     dj = _safe_load("doc_2_json")
     dj_alter = _safe_load("doc_2_json_alter")
     render_from_docx = _safe_load("render_from_docx")
-    check_module = _safe_load("check_resume_valid")
-    excel_reader = _safe_load("excel_reader", "utils")
+    # check_module / preview_server 在使用对应窗口/预览时再加载，减少启动 I/O。
+    check_module = None
+    excel_reader = None
     excel_helper = _safe_load("excel_helper", "utils")
     batch_render_module = _safe_load("batch_render_from_docx")
     if batch_render_module is None:
@@ -273,7 +316,6 @@ def _load_backend():
                    "请确保打包时包含该文件，使用命令: "
                    "pyinstaller --add-data 'package/functions/batch_render_from_docx.py;.' resume_gui.py")
     doc_converter = _safe_load("doc_converter")
-    preview_server = _safe_load("preview_server")
 
 
 # ======================================================================
@@ -545,13 +587,19 @@ class ResumeGeneratorGUI(QMainWindow):
         self.selected_list = []            # 选中的员工编号
 
         self._log_buffer = deque()         # 线程安全的日志队列，由定时器批量刷新
-        self._person_rows = []             # [(item, 编号小写, 姓名小写, 部门, 部门小写)]
+        self._person_rows = []             # [(item, 编号小写, 姓名小写, 部门, 部门小写, 一级部门, 二级部门)]
         self._person_list_visible = False
         self._logo_cache = {}
         self._tool_dialogs = {}            # 打开过的工具对话框（保持引用）
+        # 同一时刻只允许一个会读写业务数据/占用 Word 的前台任务。
+        self._task_guard = threading.Lock()
+        self._active_task = None
 
         self._create_menu()
         self._create_widgets()
+        self._base_window_title = self.windowTitle()
+        # 只收集主窗口中央区的按钮；对话框按钮不在此列表，不会被误禁用。
+        self._main_action_buttons = self.centralWidget().findChildren(QPushButton)
 
         # 日志批量刷新：40ms 合并一次，避免逐行刷新界面
         self._log_timer = QTimer(self)
@@ -565,7 +613,7 @@ class ResumeGeneratorGUI(QMainWindow):
         self._filter_timer.timeout.connect(self._filter_person_list)
 
     def initialize_backend(self):
-        """窗口显示后调用：加载后台模块、启动预览服务、加载员工信息"""
+        """窗口显示后调用：加载后台模块、加载员工信息；预览服务按需启动。"""
         self._log("正在加载后台模块...")
         self._flush_log()
         QApplication.processEvents()
@@ -573,26 +621,34 @@ class ResumeGeneratorGUI(QMainWindow):
         self._log("后台模块加载完成")
         # 初始化时尝试加载员工信息
         self._load_employee_info()
-        # 启动简历预览服务（后台守护线程，跟随主程序自动退出，不阻塞GUI）
-        self._start_preview_server()
+        self._log("预览服务将在首次点击“预览效果”时启动")
 
     def _start_preview_server(self):
         """在后台启动简历预览HTTP服务，仅启动一次"""
+        global preview_server
+        if preview_server is None:
+            preview_server = _safe_load("preview_server")
         if preview_server is None:
             self._log("预览功能不可用：未找到 preview_server 模块")
-            return
+            return False
         try:
             port = preview_server.start_server_background(self.base_dir)
             if port:
                 self._log(f"简历预览服务已启动: http://127.0.0.1:{port}/")
+                return True
             else:
                 self._log("简历预览服务启动失败（端口被占用），预览功能不可用")
         except Exception as e:
             self._log(f"启动预览服务出错: {str(e)}")
+        return False
 
 
     def _open_preview(self):
         """打开预览网页，默认带上当前选中的银行模板"""
+        if preview_server is None or preview_server.get_server_port() is None:
+            if not self._start_preview_server():
+                show_warning("提示", "预览服务启动失败，请查看日志")
+                return
         if preview_server is None or preview_server.get_server_port() is None:
             show_warning("提示", "预览服务未启动，请稍后重试或查看日志")
             return
@@ -619,8 +675,60 @@ class ResumeGeneratorGUI(QMainWindow):
             menubar.addAction(text).triggered.connect(lambda checked=False, s=slot: s())
 
     def _quit_app(self):
+        with self._task_guard:
+            active = self._active_task
+        if active:
+            show_warning("任务进行中", f"“{active}”仍在执行，请等待完成后再退出，避免写坏文件。")
+            return
         if ask_yes_no("确认退出", "确定要退出简历生成器吗？"):
             QApplication.quit()
+
+    def closeEvent(self, event):
+        """防止窗口 X / Alt+F4 在写盘或调用 Word 时强杀 daemon 线程。"""
+        with self._task_guard:
+            active = self._active_task
+        if active:
+            show_warning("任务进行中", f"“{active}”仍在执行，请等待完成后再关闭窗口。")
+            event.ignore()
+            return
+        event.accept()
+
+    def _begin_task(self, name):
+        """登记互斥任务；已有任务时提示并返回 False。"""
+        with self._task_guard:
+            if self._active_task:
+                busy = self._active_task
+            else:
+                self._active_task = name
+                busy = None
+        if busy:
+            self._log(f"当前正在执行“{busy}”，请完成后再启动“{name}”。")
+            show_info("请稍候", f"当前正在执行“{busy}”，请等待完成后再操作。")
+            return False
+        if self.__dict__.get('_main_action_buttons'):
+            self._apply_busy_state()
+        return True
+
+    def _end_task(self, name=None):
+        with self._task_guard:
+            if name is None or self._active_task == name:
+                self._active_task = None
+        if self.__dict__.get('_main_action_buttons'):
+            if _on_main_thread():
+                self._apply_busy_state()
+            else:
+                self._ui(self._apply_busy_state)
+
+    def _apply_busy_state(self):
+        """统一反馈：任务中禁用主操作按钮、显示忙碌光标并在标题标识当前任务。"""
+        with self._task_guard:
+            active = self._active_task
+        for button in getattr(self, '_main_action_buttons', []):
+            if self._alive(button):
+                button.setEnabled(not bool(active))
+        self.setCursor(Qt.WaitCursor if active else Qt.ArrowCursor)
+        base = getattr(self, '_base_window_title', '长亮科技简历生成器')
+        self.setWindowTitle(f"{base}  ·  {active}…" if active else base)
 
     # ==================================================================
     # 通用小工具
@@ -911,15 +1019,17 @@ class ResumeGeneratorGUI(QMainWindow):
         # 从配置文件读取银行列表
         bank_list = []
         config_path = os.path.join(base_dir, 'config', 'bank_list.config')
+        config_read_ok = False
         try:
             if os.path.exists(config_path):
                 with open(config_path, 'r', encoding='utf-8') as f:
                     bank_list = [line.strip() for line in f if line.strip()]
+                config_read_ok = True
         except Exception as e:
             self._log(f"读取银行列表出错: {str(e)}")
         
-        # 如果没有读取到银行列表，使用默认值
-        if not bank_list:
+        # 只有配置不存在/读取失败才用默认值；用户主动清空列表不应“复活”银行。
+        if not bank_list and not config_read_ok:
             bank_list = ["长亮科技", "测试银行", "招商银行", "建设银行", "工商银行", "农业银行"]
         
         return bank_list
@@ -972,6 +1082,8 @@ class ResumeGeneratorGUI(QMainWindow):
                 self.bank_combobox.setCurrentText(current)
             elif new_bank_list:
                 self.bank_combobox.setCurrentIndex(0)
+            # 银行管理可能替换了 png/ico 内容；只按路径缓存会继续显示旧 Logo。
+            self._logo_cache.clear()
             self._update_bank_logo()
             self._log("银行列表已刷新")
         except Exception as e:
@@ -1019,11 +1131,19 @@ class ResumeGeneratorGUI(QMainWindow):
         if not os.path.exists(file_path):
             self._log(f"文件不存在: {file_path}")
             return
+        if not self._begin_task("解析技术人员信息"):
+            return
         self._log(f"开始解析技术人员信息文件: {file_path}")
         self._update_progress(10)
         # 确保传递绝对路径
         absolute_path = os.path.abspath(file_path)
-        threading.Thread(target=self._parse_tech_info_thread, args=(absolute_path,), daemon=True).start()
+        threading.Thread(target=self._parse_tech_task, args=(absolute_path,), daemon=True).start()
+
+    def _parse_tech_task(self, absolute_path):
+        try:
+            self._parse_tech_info_thread(absolute_path)
+        finally:
+            self._end_task("解析技术人员信息")
 
     def _parse_tech_info_thread(self, file_path):
         """在单独线程中解析技术人员信息"""
@@ -1105,44 +1225,20 @@ class ResumeGeneratorGUI(QMainWindow):
                         self._log(f"[ERROR] 未找到excel_2_info_json.py文件: {excel_2_json_path}")
                         return
                 
-                # 检查模块是否有main函数
-                if excel_2_json_module and hasattr(excel_2_json_module, 'main'):
-                    # 重定向stdout以捕获输出
-                    import io
-                    old_stdout = sys.stdout
-                    sys.stdout = io.StringIO()
-                    
-                    try:
-                        # 保存原始的sys.argv
-                        original_argv = sys.argv.copy()
-                        
-                        # 设置sys.argv以传递文件路径参数
-                        sys.argv = [sys.argv[0], file_path]
-                        
-                        # 执行main函数（不直接传递参数）
-                        excel_2_json_module.main()
-                        
-                        # 获取输出并记录
-                        output = sys.stdout.getvalue()
-                        self._log("[OK] excel_2_info_json功能执行成功")
-                        for line in output.split('\n'):
-                            if line.strip():
-                                self._log(f"  {line.strip()}")
-                    except Exception as e:
-                        self._log(f"[ERROR] excel_2_info_json功能执行出错: {str(e)}")
-                        import traceback
-                        self._log(traceback.format_exc())
-                    finally:
-                        # 恢复sys.argv和stdout
-                        sys.argv = original_argv
-                        sys.stdout = old_stdout
-                else:
+                # 直接传路径，不修改进程全局 sys.argv/stdout；失败由异常返回。
+                if not excel_2_json_module or not hasattr(excel_2_json_module, 'main'):
                     self._log("[ERROR] excel_2_info_json模块没有main函数")
+                    self._update_progress(0)
                     return
+                saved_count = excel_2_json_module.main(file_path)
+                if not saved_count:
+                    raise RuntimeError("excel_2_info_json未保存任何人员信息")
+                self._log(f"[OK] excel_2_info_json功能执行成功，保存 {saved_count} 份人员信息")
             except Exception as e:
                 self._log(f"[ERROR] 导入或执行excel_2_info_json模块时出错: {str(e)}")
                 import traceback
                 self._log(traceback.format_exc())
+                self._update_progress(0)
                 return
             
             self._update_progress(90)
@@ -1153,10 +1249,13 @@ class ResumeGeneratorGUI(QMainWindow):
             self._update_progress(100)
             self._log("🎉 技术人员信息解析完成！")
             
-        except Exception as e:
+        except BaseException as e:
+            # 旧版后端用 sys.exit(1) 报错（SystemExit 不是 Exception）。工作线程
+            # 必须接住它并复位进度，否则界面会永久停在 60% 且没有错误提示。
             self._log(f"解析技术人员信息时出错: {str(e)}")
             import traceback
             self._log(traceback.format_exc())
+            self._update_progress(0)
 
 
     # ==================================================================
@@ -1259,7 +1358,7 @@ class ResumeGeneratorGUI(QMainWindow):
                 dept_info = f"{level1}-{level2}" if level1 and level2 else level1 or level2
                 # 只有当工号和姓名都不为空时才添加
                 if emp_no and person_name:
-                    all_persons.append((emp_no, person_name, dept_info or ''))
+                    all_persons.append((emp_no, person_name, dept_info or '', str(level1 or ''), str(level2 or '')))
 
         # 如果从 emp_list.json 没有获取到姓名，回退到从 modify_json 目录读取
         if not all_persons and emp_info:
@@ -1285,7 +1384,8 @@ class ResumeGeneratorGUI(QMainWindow):
                                     level1 = emp.get('Level1Dept', '')
                                     level2 = emp.get('Level2Dept', '')
                                     dept_info = f"{level1}-{level2}" if level1 and level2 else level1 or level2
-                                    all_persons.append((str(emp_no), str(person_name), dept_info or ''))
+                                    all_persons.append((str(emp_no), str(person_name), dept_info or '',
+                                                        str(level1 or ''), str(level2 or '')))
                     except Exception as e:
                         self._log(f"处理文件{json_file}时出错: {str(e)}")
                         continue
@@ -1302,12 +1402,16 @@ class ResumeGeneratorGUI(QMainWindow):
             tree.clear()
             items = []
             self._person_rows = []
-            for emp_no, name, dept in rows:
+            for row in rows:
+                emp_no, name, dept = row[:3]
+                level1 = row[3] if len(row) > 3 else ''
+                level2 = row[4] if len(row) > 4 else ''
                 it = QTreeWidgetItem(["", emp_no, name, dept])
                 it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
                 it.setCheckState(0, Qt.Unchecked)
                 items.append(it)
-                self._person_rows.append((it, emp_no.lower(), name.lower(), dept, dept.lower()))
+                self._person_rows.append((it, emp_no.lower(), name.lower(), dept, dept.lower(),
+                                          level1, level2))
             tree.addTopLevelItems(items)
         finally:
             tree.setUpdatesEnabled(True)
@@ -1398,11 +1502,13 @@ class ResumeGeneratorGUI(QMainWindow):
     # 人员列表：勾选 / 筛选
     # ==================================================================
     def _checked_emp_nos(self):
-        return [row[0].text(1) for row in self._person_rows if row[0].checkState(0) == Qt.Checked]
+        checked = (row[0].text(1) for row in self._person_rows
+                   if row[0].checkState(0) == Qt.Checked)
+        return normalize_emp_nos(checked)
 
     def _set_checked_by_emp_nos(self, emp_nos):
         """按工号集合设置勾选状态，返回匹配到的人数"""
-        wanted = set(emp_nos)
+        wanted = set(normalize_emp_nos(emp_nos))
         matched = 0
         tree = self.person_tree
         tree.setUpdatesEnabled(False)
@@ -1422,10 +1528,12 @@ class ResumeGeneratorGUI(QMainWindow):
             # 保存选中的员工编号到带时间戳的文件
             timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
             self._save_selected_emp_numbers(self.selected_list, timestamp)
+            self.selected_count_var.set(f"已选择 {len(self.selected_list)} 人")
             self._log(f"已确认选择 {len(self.selected_list)} 人")
             self._log(f"选中的员工编号: {', '.join(self.selected_list)}")
         else:
             self._log("未选择任何人员")
+            self.selected_count_var.set("未选择任何人员")
             show_info("提示", "请选择人员")
 
     def _update_person_list_selection(self):
@@ -1442,6 +1550,7 @@ class ResumeGeneratorGUI(QMainWindow):
                 row[0].setCheckState(0, Qt.Unchecked)
                 count += 1
         self.selected_list = []
+        self.selected_count_var.set("未选择任何人员")
         self._log(f"已清除 {count} 人的选择状态")
 
     def _load_last_selected(self):
@@ -1465,36 +1574,41 @@ class ResumeGeneratorGUI(QMainWindow):
             selected_files = []
             for filename in os.listdir(config_dir):
                 if filename.startswith("selected_list_"):
-                    timestamp_str = filename[len("selected_list_"):].replace(".txt", "")
                     try:
-                        try:
-                            datetime.strptime(timestamp_str, "%Y%m%d%H%M%S")
-                            selected_files.append((filename, timestamp_str))
-                        except ValueError:
-                            # 使用文件修改时间作为备选
-                            mod_time = os.path.getmtime(os.path.join(config_dir, filename))
-                            selected_files.append((filename, str(int(mod_time))))
+                        path = os.path.join(config_dir, filename)
+                        if os.path.isfile(path):
+                            # 统一按真实修改时间排序，避免 14 位时间戳字符串压过 epoch。
+                            selected_files.append((os.path.getmtime(path), filename))
                     except Exception:
                         continue
 
             if selected_files:
-                selected_files.sort(key=lambda x: x[1], reverse=True)
-                latest_file = selected_files[0][0]
+                selected_files.sort(reverse=True)
+                latest_file = selected_files[0][1]
                 with open(os.path.join(config_dir, latest_file), 'r', encoding='utf-8') as f:
                     content = f.read().strip()
                 if not content:
                     show_info("提示", "最近的选择文件为空")
                     return
-                self.selected_list = [no.strip() for no in content.split(',')]
-                matched_count = self._set_checked_by_emp_nos(self.selected_list)
+                if content.upper() == "ALL":
+                    self.selected_list = ["ALL"]
+                    self.selected_count_var.set("已选择全部人员")
+                    self._log(f"已加载最近选择：全部人员（来自 {latest_file}）")
+                    return
+                candidates = normalize_emp_nos(content.replace('，', ',').split(','))
+                matched_count = self._set_checked_by_emp_nos(candidates)
                 if matched_count > 0:
+                    self.selected_list = self._checked_emp_nos()
+                    self.selected_count_var.set(f"已选择 {len(self.selected_list)} 人")
                     self._log(f"已加载最近选择的 {matched_count} 人")
                     self._log(f"来自文件: {latest_file}")
-                    if matched_count < len(self.selected_list):
-                        self._log(f"注意: 有 {len(self.selected_list) - matched_count} 个员工编号在当前列表中未找到")
+                    if matched_count < len(candidates):
+                        self._log(f"注意: 有 {len(candidates) - matched_count} 个员工编号在当前列表中未找到")
                 else:
+                    self.selected_list = []
+                    self.selected_count_var.set("未选择任何人员")
                     self._log("警告: 未找到任何匹配的员工记录")
-                    self._log(f"尝试匹配的员工编号: {', '.join(self.selected_list)}")
+                    self._log("历史记录中的员工编号在当前人员列表中均不存在")
             else:
                 # 也尝试检查默认的 selected_list.txt 文件
                 default_file = os.path.join(config_dir, "selected_list.txt")
@@ -1502,9 +1616,17 @@ class ResumeGeneratorGUI(QMainWindow):
                     with open(default_file, 'r', encoding='utf-8') as f:
                         content = f.read().strip()
                     if content:
-                        self.selected_list = [no.strip() for no in content.split(',')]
-                        matched_count = self._set_checked_by_emp_nos(self.selected_list)
-                        self._log(f"已从默认文件加载选择的 {matched_count} 人")
+                        if content.upper() == "ALL":
+                            self.selected_list = ["ALL"]
+                            self.selected_count_var.set("已选择全部人员")
+                            self._log("已从默认文件加载：全部人员")
+                        else:
+                            candidates = normalize_emp_nos(content.replace('，', ',').split(','))
+                            matched_count = self._set_checked_by_emp_nos(candidates)
+                            self.selected_list = self._checked_emp_nos() if matched_count else []
+                            self.selected_count_var.set(
+                                f"已选择 {len(self.selected_list)} 人" if matched_count else "未选择任何人员")
+                            self._log(f"已从默认文件加载选择的 {matched_count} 人")
                     else:
                         show_info("提示", "默认选择文件为空")
                 else:
@@ -1541,14 +1663,14 @@ class ResumeGeneratorGUI(QMainWindow):
         use_level2 = level2_dept not in ('全部', None) and use_level1
         tree.setUpdatesEnabled(False)
         try:
-            for item, no_l, name_l, dept, dept_l in self._person_rows:
+            for item, no_l, name_l, dept, dept_l, level1, level2 in self._person_rows:
                 ok = True
                 if search_text and not (search_text in no_l or search_text in name_l or search_text in dept_l):
                     ok = False
                 if ok and use_level1:
-                    ok = level1_dept in dept
+                    ok = level1 == level1_dept
                 if ok and use_level2:
-                    ok = f"{level1_dept}-{level2_dept}" in dept or level2_dept in dept
+                    ok = level2 == level2_dept
                 if item.isHidden() == ok:
                     item.setHidden(not ok)
         finally:
@@ -1599,14 +1721,34 @@ class ResumeGeneratorGUI(QMainWindow):
                 return
             
             if emp_numbers:
-                # 更新selected_list
-                self.selected_list = emp_numbers
-                # 更新人员列表选择状态
-                self._update_person_list_selection()
-                # 更新状态显示
-                self.selected_count_var.set(f"已选择 {len(emp_numbers)} 人")
-                self._log(f"成功导入名单，共 {len(emp_numbers)} 人")
-                self._log(f"导入的员工编号: {', '.join(emp_numbers)}")
+                if emp_numbers == ["ALL"]:
+                    self.selected_list = ["ALL"]
+                    self.selected_count_var.set("已选择全部人员")
+                    self._log("名单包含 ALL：生成时将处理全部人员")
+                else:
+                    candidates = normalize_emp_nos(emp_numbers)
+                    known = {normalize_emp_no(emp.get('EmpNo', ''))
+                             for emp in getattr(self, 'employee_info', [])}
+                    known.discard('')
+                    if known:
+                        matched = [n for n in candidates if n in known]
+                        missing = [n for n in candidates if n not in known]
+                    else:
+                        matched, missing = candidates, []
+                    if not matched:
+                        show_warning("警告", "名单中的工号均不在当前人员名单中，请先解析技术人员 Excel")
+                        self.selected_list = []
+                        self.selected_count_var.set("未匹配到任何人员")
+                        self._log(f"名单 {len(candidates)} 个工号均未匹配；示例: {', '.join(candidates[:5])}")
+                        return
+                    self.selected_list = matched
+                    self._update_person_list_selection()
+                    suffix = f"（另有 {len(missing)} 个未匹配已忽略）" if missing else ""
+                    self.selected_count_var.set(f"已选择 {len(matched)} 人{suffix}")
+                    self._log(f"成功导入并匹配名单，共 {len(matched)} 人{suffix}")
+                    if missing:
+                        self._log(f"未匹配工号: {', '.join(missing[:20])}{' ...' if len(missing) > 20 else ''}")
+                    emp_numbers = matched
                 # 保存到最近选择
                 timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
                 self._save_selected_emp_numbers(emp_numbers, timestamp)
@@ -1652,19 +1794,12 @@ class ResumeGeneratorGUI(QMainWindow):
                     # 跳过标题行
                     continue
                 
-                # 处理单元格值，确保为字符串
+                # 不抽取任意数字串：仅接受纯工号单元格，并规范浮点/前导零。
                 if cell_value is not None:
-                    # 转换为字符串并去除空白字符
-                    emp_no = str(cell_value).strip()
-                    
-                    # 过滤空值和只包含非数字字符的值
-                    if emp_no and any(char.isdigit() for char in emp_no):
-                        # 提取数字部分作为员工编号
-                        import re
-                        digits_only = re.findall(r'\d+', emp_no)
-                        if digits_only:
-                            emp_numbers.append(digits_only[0])
-            
+                    emp_no = normalize_emp_no(cell_value)
+                    if emp_no.isdigit() and len(emp_no) <= 5:
+                        emp_numbers.append(emp_no)
+            emp_numbers = normalize_emp_nos(emp_numbers)
             self._log(f"从Excel文件首列读取到 {len(emp_numbers)} 个有效员工编号")
             return emp_numbers
             
@@ -1679,13 +1814,7 @@ class ResumeGeneratorGUI(QMainWindow):
             with open(file_path, 'r', encoding='utf-8') as file:
                 content = file.read().strip()
             
-            # 解析工号，支持逗号、空格、换行等分隔符
-            emp_numbers = []
-            # 替换所有非数字字符为逗号，然后分割
-            import re
-            cleaned_content = re.sub(r'[^0-9]', ',', content)
-            emp_numbers = [num.strip() for num in cleaned_content.split(',') if num.strip()]
-            
+            emp_numbers = parse_employee_text(content)
             self._log(f"从文本文件解析出 {len(emp_numbers)} 个员工编号")
             return emp_numbers
             
@@ -1695,10 +1824,7 @@ class ResumeGeneratorGUI(QMainWindow):
                 with open(file_path, 'r', encoding='gbk') as file:
                     content = file.read().strip()
                 
-                import re
-                cleaned_content = re.sub(r'[^0-9]', ',', content)
-                emp_numbers = [num.strip() for num in cleaned_content.split(',') if num.strip()]
-                
+                emp_numbers = parse_employee_text(content)
                 self._log(f"使用GBK编码从文本文件解析出 {len(emp_numbers)} 个员工编号")
                 return emp_numbers
             except Exception as e:
@@ -1720,6 +1846,8 @@ class ResumeGeneratorGUI(QMainWindow):
         if not os.path.exists(folder_path) or not os.path.isdir(folder_path):
             self._log(f"文件夹不存在或不是有效文件夹: {folder_path}")
             return
+        if not self._begin_task("解析简历文件"):
+            return
         self._log(f"===== 开始批量解析文件夹: {folder_path} =====")
         self._update_progress(0)
         threading.Thread(target=self._parse_flow, args=(folder_path,), daemon=True).start()
@@ -1729,8 +1857,12 @@ class ResumeGeneratorGUI(QMainWindow):
         try:
             self._log("【步骤1】开始执行文件批量转换...")
             try:
-                self._batch_convert_to_json(folder_path)
-                self._log("文件批量转换完成")
+                processed, failed = self._batch_convert_to_json(folder_path)
+                if processed == 0 and failed > 0:
+                    self._log("文件批量转换全部失败，停止更新 AdditionInfo")
+                    show_error("解析失败", f"共 {failed} 个文件处理失败，未成功生成任何 JSON。请查看日志。")
+                    return
+                self._log(f"文件批量转换结束：成功/跳过 {processed}，失败 {failed}")
             except Exception as e:
                 self._log(f"文件转换出错: {str(e)}")
                 self._log(f"错误堆栈: {traceback.format_exc()}")
@@ -1738,9 +1870,13 @@ class ResumeGeneratorGUI(QMainWindow):
                 return
 
             self._log("【步骤2】开始执行AdditionInfo信息更新...")
-            if self._update_addition_info():
+            update_ok = self._update_addition_info()
+            if update_ok and failed == 0:
                 self._log("===== 解析和更新人员信息任务完成 =====")
                 show_info("成功", "解析和更新人员信息任务完成")
+            elif update_ok and failed > 0:
+                self._log(f"警告: 部分文件解析失败 {failed} 个，其余文件的 AdditionInfo 已更新")
+                show_warning("部分完成", f"有 {failed} 个简历文件解析失败，其余已处理；请查看日志。")
             else:
                 self._log("警告: AdditionInfo更新未成功或部分失败")
                 show_warning("警告", "文件解析完成，但AdditionInfo更新可能未成功，请检查日志。")
@@ -1751,6 +1887,7 @@ class ResumeGeneratorGUI(QMainWindow):
             show_error("错误", f"执行过程中出错: {str(e)}")
         finally:
             self._update_progress(0)
+            self._end_task("解析简历文件")
 
     @staticmethod
     def _json_name_for(path):
@@ -1763,14 +1900,50 @@ class ResumeGeneratorGUI(QMainWindow):
             return f"{parts[0]}_{parts[1]}_人员简历.json", parts[0]
         return f"{base_name}.json", "unknown"
 
-    def _json_file_is_valid(self, json_file):
-        if os.path.exists(json_file) and os.path.getsize(json_file) > 0:
-            try:
-                with open(json_file, 'r', encoding='utf-8') as f:
-                    return self.check_json_data_validity(json.load(f))
-            except Exception:
-                return False
-        return False
+    @staticmethod
+    def _source_fingerprint(source_path):
+        stat = os.stat(source_path)
+        return {
+            "source_path": os.path.abspath(source_path),
+            "size": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+            "parser": "resume_json_v2",
+        }
+
+    @staticmethod
+    def _source_index_path(modify_dir):
+        # 故意不用 .json 后缀，避免被“扫描 modify_json 下所有 .json”的后端误当简历。
+        return os.path.join(modify_dir, ".resume_source_index")
+
+    def _load_source_index(self, modify_dir):
+        path = self._source_index_path(modify_dir)
+        try:
+            with open(path, "r", encoding="utf-8") as stream:
+                data = json.load(stream)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _json_file_is_valid(self, json_file, source_path=None, source_index=None):
+        if not (os.path.exists(json_file) and os.path.getsize(json_file) > 0):
+            return False
+        try:
+            with open(json_file, 'r', encoding='utf-8') as f:
+                if not self.check_json_data_validity(json.load(f)):
+                    return False
+        except Exception:
+            return False
+        if source_path is None:
+            return True
+        # 只有内容有效且源文件指纹（路径/大小/mtime/解析器版本）一致才可跳过。
+        # 旧版本没有来源清单的 JSON 会重解析一次，避免源简历已改却永远不刷新。
+        entry = (source_index or {}).get(os.path.basename(json_file))
+        if not isinstance(entry, dict):
+            return False
+        try:
+            return entry == self._source_fingerprint(source_path)
+        except OSError:
+            return False
 
     def _batch_convert_docs(self, converter, doc_files, temp_dir):
         """优先用批量接口一次性转换多个 doc（只启动一次 Word）。
@@ -1796,188 +1969,224 @@ class ResumeGeneratorGUI(QMainWindow):
         return result
 
     def _doc_to_json_file(self, doc_path, json_file, emp_no):
-        """提取简历数据 -> 模板格式 -> 保存 JSON；数据无效时回退到备用解析"""
+        """提取简历数据 -> 模板格式 -> 保存 JSON；数据无效或异常时回退到备用解析"""
         if not dj:
             self._log("错误: 未能导入doc_2_json模块")
             return False
         self._log("正在提取简历数据...")
-        raw_resume_data = dj.extract_resume_universal(doc_path)
-        if not raw_resume_data:
-            self._log("提取数据失败，请检查文档格式")
-            return False
-        self._log("正在转换为模板格式...")
-        result = dj.convert_to_template_format(raw_resume_data, emp_no)
-        if not result:
-            self._log("转换失败，请检查文档数据格式")
-            return False
+        result = None
         try:
-            with open(json_file, 'w', encoding='utf-8') as f:
-                json.dump(result, f, ensure_ascii=False, indent=4)
-        except Exception as e:
-            self._log(f"保存JSON文件时出错: {e}")
-            return False
-        if not (os.path.exists(json_file) and os.path.getsize(json_file) > 0):
-            self._log(f"JSON文件保存失败: {json_file}")
-            return False
-        # 直接校验内存中的数据，省去"写完再读回来"的一次磁盘解析
-        if self.check_json_data_validity(result):
+            raw_resume_data = dj.extract_resume_universal(doc_path)
+            if not raw_resume_data:
+                self._log("主解析未提取到数据")
+            else:
+                self._log("正在转换为模板格式...")
+                result = dj.convert_to_template_format(raw_resume_data, emp_no)
+                if not result:
+                    self._log("主解析转换失败，请检查文档数据格式")
+        except Exception as exc:
+            # 解析器异常（缺表/缺姓名键等）也必须进入备用，而不是直接记失败。
+            self._log(f"主解析异常: {type(exc).__name__}: {exc}")
+            result = None
+
+        if isinstance(result, dict) and self.check_json_data_validity(result):
+            try:
+                atomic_write_json(json_file, result, indent=4)
+            except Exception as e:
+                self._log(f"保存JSON文件时出错: {e}")
+                return False
             self._log(f"处理完成，JSON文件已保存至: {json_file}")
             return True
 
-        self._log(f"JSON数据验证失败: {json_file}，尝试使用备用方法重新生成")
+        if result is not None:
+            self._log(f"主解析JSON数据验证失败: {json_file}，尝试使用备用方法重新生成")
         if not dj_alter:
             self._log("备用模块不可用")
             return False
         try:
-            if not dj_alter.extract_resume_alt(doc_path):
-                self._log("备用方法提取数据失败")
+            # 备用只返回内存字典，不自行决定输出文件名/目录；统一由调用方验证并
+            # 写到 GUI 的 json_file，避免 .doc 临时名/_已转换 造成“写一处读一处”。
+            alt_data = dj_alter.extract_resume_alt(doc_path, write_file=False)
+            if not isinstance(alt_data, dict) or not alt_data:
+                self._log("备用方法提取数据失败或返回结构不符合约定")
                 return False
-            if os.path.exists(json_file) and os.path.getsize(json_file) > 0:
-                with open(json_file, 'r', encoding='utf-8') as f:
-                    alt_data = json.load(f)
-                if isinstance(alt_data, dict) and self.check_json_data_validity(alt_data):
-                    self._log(f"备用方法生成JSON成功: {json_file}")
-                    return True
+            if not self.check_json_data_validity(alt_data):
                 self._log(f"备用方法生成的JSON数据仍然无效: {json_file}")
                 return False
-            self._log("备用方法未生成有效的JSON文件")
-            return False
+            atomic_write_json(json_file, alt_data, indent=4)
+            self._log(f"备用方法生成JSON成功: {json_file}")
+            return True
         except Exception as e:
             self._log(f"备用方法执行异常: {str(e)}")
             return False
 
     def _batch_convert_to_json(self, input_folder):
-        """
-        批量将文件夹中的 docx/doc 文件转换为 json（只执行 JSON 转换部分）。
+        """批量把 doc/docx 解析为简历 JSON，返回 (成功或跳过数, 失败数)。
 
-        相对原版的提速点：
-          1. 先判断目标 JSON 是否已存在且有效，已存在的直接跳过，不再白做 doc->docx 转换
-          2. 需要转换的 doc 尽量用批量接口一次完成
-          3. 写出 JSON 后直接校验内存数据，不再读回磁盘
-          4. 收尾验证只检查本次处理的文件，而不是重新读取目录下全部 JSON
+        安全约束：
+          * 已有 JSON 仅在同一源文件指纹（路径/大小/mtime/解析器版本）一致时跳过；
+          * 多输入映射同一 JSON 目标时后到者按冲突失败处理，不静默覆盖；
+          * 临时转换目录放在应用 temp/ 下且每次唯一，finally 清理，不污染用户源目录；
+          * JSON 通过主/备解析统一校验后再原子写入，写后回读验证。
         """
-        temp_dir = os.path.join(input_folder, "temp_converted")
-        os.makedirs(temp_dir, exist_ok=True)
-
-        # 输出目录，使用当前工作目录确保在应用程序所在位置保存文件
-        modify_dir = os.path.join(os.getcwd(), "output", "modify_json")
-        try:
-            os.makedirs(modify_dir, exist_ok=True)
-            if os.path.isdir(modify_dir):
-                self._log(f"输出目录已准备就绪: {modify_dir}")
-            else:
-                self._log(f"警告: 无法创建或访问输出目录: {modify_dir}")
-                modify_dir = os.path.abspath(os.path.join(os.getcwd(), "output", "modify_json"))
-                os.makedirs(modify_dir, exist_ok=True)
-                self._log(f"已切换到备选输出目录: {modify_dir}")
-        except Exception as e:
-            self._log(f"创建输出目录时出错: {e}")
-            modify_dir = os.path.abspath(os.path.join(os.getcwd(), "resume_json_output"))
-            os.makedirs(modify_dir, exist_ok=True)
-            self._log(f"已使用默认备用目录: {modify_dir}")
+        modify_dir = os.path.join(base_dir, "output", "modify_json")
+        os.makedirs(modify_dir, exist_ok=True)
+        os.makedirs(self.temp_dir, exist_ok=True)
+        temp_dir = tempfile.mkdtemp(prefix="resume_convert_", dir=self.temp_dir)
 
         processed_files = 0
         failed_files = 0
         converted_files = 0
+        produced = []
+        source_index = self._load_source_index(modify_dir)
+        index_changed = False
 
-        # 遍历文件夹中的所有 .doc 和 .docx 文件（跳过 temp_converted 与临时文件）
-        resume_files = []
-        for dirpath, dirs, files in os.walk(input_folder):
-            if "temp_converted" in dirs:
-                dirs.remove("temp_converted")
-            for file in files:
-                if file.lower().endswith(('.doc', '.docx')) and not file.startswith('~$'):
-                    resume_files.append(os.path.join(dirpath, file))
-        total_files = len(resume_files)
-        self._log(f"共发现 {total_files} 个简历文件")
+        try:
+            resume_files = []
+            for dirpath, dirs, files in os.walk(input_folder):
+                # 旧版把临时转换产物放在源目录下的 temp_converted；仍跳过。
+                for temp_name in list(dirs):
+                    if temp_name == "temp_converted" or temp_name.startswith("resume_convert_"):
+                        dirs.remove(temp_name)
+                for file in files:
+                    if file.lower().endswith(('.doc', '.docx')) and not file.startswith('~$'):
+                        resume_files.append(os.path.join(dirpath, file))
+            resume_files.sort(key=lambda path: path.lower())
+            total_files = len(resume_files)
+            self._log(f"共发现 {total_files} 个简历文件")
 
-        # doc 转换器：优先使用 batch_render_from_docx 中引用的
-        if batch_render_module is not None and hasattr(batch_render_module, 'doc_converter'):
-            converter = batch_render_module.doc_converter
-        else:
-            converter = doc_converter
+            if batch_render_module is not None and hasattr(batch_render_module, 'doc_converter'):
+                converter = batch_render_module.doc_converter
+            else:
+                converter = doc_converter
 
-        # 预处理：确定每个文件的 JSON 名称，并找出已有有效 JSON 的文件
-        plan = []
-        for file_path in resume_files:
-            json_name, emp_no = self._json_name_for(file_path)
-            json_file = os.path.join(modify_dir, json_name)
-            plan.append((file_path, json_file, emp_no, self._json_file_is_valid(json_file)))
-
-        doc_todo = [fp for fp, _, _, skip in plan if not skip and fp.lower().endswith('.doc')]
-        pre_converted = self._batch_convert_docs(converter, doc_todo, temp_dir) if (doc_todo and converter) else {}
-
-        produced = []        # 本次新生成的 JSON
-        for index, (file_path, json_file, emp_no, skip) in enumerate(plan, 1):
-            self._log(f"[{index}/{total_files}] 正在处理文件: {os.path.basename(file_path)}")
-            try:
-                if skip:
-                    self._log(f"JSON文件已存在且有效，跳过处理: {json_file}")
-                    processed_files += 1
+            # 目标名冲突检测。同一输入文件由调用方扫描一次；不同来源映射同一
+            # 工号_姓名_人员简历.json 时，不能静默覆盖。
+            plan = []
+            target_sources = {}
+            for file_path in resume_files:
+                json_name, emp_no = self._json_name_for(file_path)
+                emp_no = normalize_emp_no(emp_no) if emp_no != "unknown" else emp_no
+                json_file = os.path.abspath(os.path.join(modify_dir, json_name))
+                target_key = os.path.normcase(json_file)
+                if target_key in target_sources:
+                    plan.append({
+                        "file_path": file_path, "json_file": json_file, "emp_no": emp_no,
+                        "skip": False, "conflict": target_sources[target_key],
+                    })
                     continue
+                target_sources[target_key] = file_path
+                plan.append({
+                    "file_path": file_path, "json_file": json_file, "emp_no": emp_no,
+                    "skip": self._json_file_is_valid(json_file, file_path, source_index),
+                    "conflict": None,
+                })
 
-                processed_doc_path = file_path
-                if file_path.lower().endswith('.doc'):
-                    self._log("检测到doc格式文件，正在转换为docx...")
-                    try:
-                        key = os.path.normcase(os.path.abspath(file_path))
-                        if key in pre_converted:
-                            processed_doc_path = pre_converted[key]
-                        elif converter and hasattr(converter, 'convert_doc_to_docx'):
-                            processed_doc_path = converter.convert_doc_to_docx(file_path, temp_dir)
-                        else:
-                            self._log("警告: 缺少doc_converter模块或convert_doc_to_docx方法，无法转换doc文件")
-                            failed_files += 1
-                            continue
-                        if not processed_doc_path or not os.path.exists(processed_doc_path):
-                            self._log("转换失败: 未生成docx文件")
-                            failed_files += 1
-                            continue
-                        converted_files += 1
-                        self._log(f"转换成功: {os.path.basename(processed_doc_path)}")
-                    except Exception as e:
-                        self._log(f"转换失败: {e}")
+            doc_todo = [item["file_path"] for item in plan
+                        if not item["skip"] and not item["conflict"]
+                        and item["file_path"].lower().endswith('.doc')]
+            # 不同子目录可能包含同名 .doc；这些文件不能交给共享扁平输出的批量
+            # 接口，必须各自用唯一临时子目录单独转换。
+            basename_counts = Counter(os.path.basename(path).lower() for path in doc_todo)
+            batch_candidates = [path for path in doc_todo
+                                if basename_counts[os.path.basename(path).lower()] == 1]
+            pre_converted = (self._batch_convert_docs(converter, batch_candidates, temp_dir)
+                             if (batch_candidates and converter) else {})
+
+            for index, item in enumerate(plan, 1):
+                file_path = item["file_path"]
+                json_file = item["json_file"]
+                emp_no = item["emp_no"]
+                self._log(f"[{index}/{total_files}] 正在处理文件: {os.path.basename(file_path)}")
+                try:
+                    if item["conflict"]:
                         failed_files += 1
+                        self._log(
+                            "[ERROR] JSON 目标名冲突，已跳过以避免覆盖："
+                            f"{os.path.relpath(file_path, input_folder)} 与 "
+                            f"{os.path.relpath(item['conflict'], input_folder)} -> {os.path.basename(json_file)}"
+                        )
+                        continue
+                    if item["skip"]:
+                        processed_files += 1
+                        self._log(f"JSON 已存在、内容有效且源文件未变更，跳过: {json_file}")
                         continue
 
-                if self._doc_to_json_file(processed_doc_path, json_file, emp_no):
-                    processed_files += 1
-                    produced.append(json_file)
-                else:
+                    processed_doc_path = file_path
+                    if file_path.lower().endswith('.doc'):
+                        self._log("检测到doc格式文件，正在转换为docx...")
+                        try:
+                            key = os.path.normcase(os.path.abspath(file_path))
+                            if key in pre_converted:
+                                processed_doc_path = pre_converted[key]
+                            elif converter and hasattr(converter, 'convert_doc_to_docx'):
+                                unique_dir = os.path.join(temp_dir, f"item_{index}")
+                                os.makedirs(unique_dir, exist_ok=True)
+                                processed_doc_path = converter.convert_doc_to_docx(file_path, unique_dir)
+                            else:
+                                self._log("警告: 缺少doc_converter模块或convert_doc_to_docx方法，无法转换doc文件")
+                                failed_files += 1
+                                continue
+                            if not processed_doc_path or not is_valid_docx(processed_doc_path):
+                                self._log("转换失败或生成的 docx 结构校验不通过")
+                                failed_files += 1
+                                continue
+                            converted_files += 1
+                            self._log(f"转换成功: {os.path.basename(processed_doc_path)}")
+                        except Exception as e:
+                            self._log(f"转换失败: {e}")
+                            failed_files += 1
+                            continue
+
+                    if self._doc_to_json_file(processed_doc_path, json_file, emp_no):
+                        processed_files += 1
+                        produced.append(json_file)
+                        source_index[os.path.basename(json_file)] = self._source_fingerprint(file_path)
+                        index_changed = True
+                    else:
+                        failed_files += 1
+                except Exception as e:
+                    self._log(f"处理失败: {str(e)}")
                     failed_files += 1
-            except Exception as e:
-                self._log(f"处理失败: {str(e)}")
-                failed_files += 1
-            finally:
-                self._update_progress(int(index / max(total_files, 1) * 100))
+                finally:
+                    self._update_progress(int(index / max(total_files, 1) * 100))
 
-        # 处理完成后进行验证（只验证本次新生成的文件）
-        json_files_validated = 0
-        if produced:
+            # 写后回读验证，不能只查文件存在/大小。
+            json_files_validated = 0
+            if produced:
+                self._log("=" * 50)
+                self._log("开始回读验证本次生成的简历JSON文件...")
+                for json_path in produced:
+                    try:
+                        with open(json_path, 'r', encoding='utf-8') as stream:
+                            payload = json.load(stream)
+                        if self.check_json_data_validity(payload):
+                            json_files_validated += 1
+                        else:
+                            self._log(f"  ✗ 回读校验未通过 {os.path.basename(json_path)}")
+                    except Exception as exc:
+                        self._log(f"  ✗ 回读校验失败 {os.path.basename(json_path)}: {exc}")
+
+            if index_changed:
+                try:
+                    atomic_write_json(self._source_index_path(modify_dir), source_index, indent=2)
+                except Exception as exc:
+                    # 清单写失败只会导致下次重解析，不会导致跳过已过期数据。
+                    self._log(f"[WARNING] 写源文件指纹清单失败，下次将重新解析: {exc}")
+
             self._log("=" * 50)
-            self._log("开始验证生成的简历JSON文件...")
-            for json_path in produced:
-                if os.path.exists(json_path) and os.path.getsize(json_path) > 0:
-                    json_files_validated += 1
-                else:
-                    self._log(f"  ✗ 验证简历JSON文件失败 {os.path.basename(json_path)}")
+            self._log("简历批处理结束")
+            self._log(f"总简历文件数: {total_files}")
+            self._log(f"成功入库或有效跳过: {processed_files}")
+            self._log(f"转换文件数: {converted_files}")
+            self._log(f"处理失败（含目标名冲突）: {failed_files}")
+            if produced:
+                self._log(f"简历JSON回读验证通过: {json_files_validated}/{len(produced)}")
+            self._log(f"简历JSON目录: {modify_dir}")
+            return processed_files, failed_files
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
-        self._log("=" * 50)
-        self._log("简历批处理完成！")
-        self._log(f"总简历文件数: {total_files}")
-        self._log(f"成功入库处理: {processed_files}")
-        self._log(f"转换文件数: {converted_files}")
-        self._log(f"处理入库失败: {failed_files}")
-        if produced:
-            self._log(f"简历JSON文件验证成功: {json_files_validated}/{len(produced)}")
-        self._log(f"简历JSON目录: {modify_dir}")
-
-        # 更新人员名单
-        self._update_person_list()
-
-    # ==================================================================
-    # 简历生成
-    # ==================================================================
     def _generate_resumes(self):
         bankname = self._current_bank()
         if not bankname:
@@ -1985,10 +2194,6 @@ class ResumeGeneratorGUI(QMainWindow):
             return
 
         mode = self._generate_mode()
-        # 隐藏人员选择框架，把空间让给进度条和日志
-        if mode == "selected":
-            self._toggle_person_list_visibility()
-
         if mode == "all":
             # 按名单生成简历：根据上传的名单内容决定生成范围
             if self.selected_list and self.selected_list[0].upper() == 'ALL':
@@ -2000,27 +2205,32 @@ class ResumeGeneratorGUI(QMainWindow):
                     self._log("请先确认名单选择")
                     show_info("提示", "请先点击'确认选择'按钮")
                     return
-                person_names = self.selected_list
+                person_names = normalize_emp_nos(self.selected_list)
                 self._log(f"开始按名单生成简历，银行: {bankname}，人员数量: {len(person_names)}")
                 self._log(f"名单中的员工编号: {', '.join(person_names)}")
         else:
-            # 自定义生成简历：根据界面选择的人员生成
-            if not self.selected_list:
-                emp_numbers = self._checked_emp_nos()
-                if not emp_numbers:
-                    self._log("请先选择或确认要生成简历的人员")
-                    show_info("提示", "请先选择人员并点击'确认选择'按钮")
-                    self._show_person_list()          # 恢复人员列表显示
-                    return
-                # 自动保存并确认选择
-                self.selected_list = emp_numbers
-                timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-                self._save_selected_emp_numbers(emp_numbers, timestamp, bankname, emp_numbers)
+            # 以点击时的真实勾选为准：确认后再改勾选/取消勾选，不能继续用旧的 selected_list。
+            emp_numbers = self._checked_emp_nos()
+            if not emp_numbers:
+                self._log("请先勾选要生成简历的人员")
+                show_info("提示", "请先勾选要生成简历的人员")
+                self._show_person_list()          # 恢复人员列表显示
+                return
+            self.selected_list = emp_numbers
+            self.selected_count_var.set(f"已选择 {len(emp_numbers)} 人")
+            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            # 仅保存名单，不传 bankname（旧代码会误触发不写文件的假生成逻辑）。
+            self._save_selected_emp_numbers(emp_numbers, timestamp)
             # 批生成函数需要工号来过滤JSON文件
-            person_names = self.selected_list
+            person_names = emp_numbers
             self._log(f"开始生成选中人员简历，银行: {bankname}，人员数量: {len(person_names)}")
             self._log(f"选中的员工编号: {', '.join(person_names)}")
 
+        if not self._begin_task("生成简历"):
+            return
+        # 隐藏人员选择框架，把空间让给进度条和日志
+        if mode == "selected":
+            self._toggle_person_list_visibility()
         self._batch_generate_resumes_in_thread(bankname, person_names)
 
     def _update_addition_info(self, person_names=None):
@@ -2043,7 +2253,7 @@ class ResumeGeneratorGUI(QMainWindow):
             os.makedirs(modify_dir, exist_ok=True)
             self._log(f"检查目录: info_dir={info_dir}, modify_dir={modify_dir}")
 
-            target_emp_nos = (set(person_names)
+            target_emp_nos = (set(normalize_emp_nos(person_names))
                               if person_names and person_names != "all" and isinstance(person_names, list)
                               else None)
 
@@ -2134,10 +2344,14 @@ class ResumeGeneratorGUI(QMainWindow):
                         skipped_count += 1
                         continue
 
+                    addition = self._extract_addition_info(info_data)
+                    if not isinstance(addition, dict) or not addition:
+                        self._log(f"  跳过: {resume_file} 对应的人员信息为空，保留原 AdditionInfo")
+                        skipped_count += 1
+                        continue
                     person_name = next(iter(resume_data))   # 第一个键（通常是姓名）
-                    resume_data[person_name]["AdditionInfo"] = self._extract_addition_info(info_data)
-                    with open(resume_path, 'w', encoding='utf-8') as f:
-                        json.dump(resume_data, f, ensure_ascii=False, indent=4)
+                    resume_data[person_name]["AdditionInfo"] = addition
+                    atomic_write_json(resume_path, resume_data, indent=4)
 
                     # 处理特殊字段信息
                     if has_special_info_module:
@@ -2203,7 +2417,8 @@ class ResumeGeneratorGUI(QMainWindow):
             if has_special_info_module:
                 self._log(f"特殊字段处理 - 成功: {special_info_processed}, 失败: {special_info_failed}")
 
-            return updated_count > 0 and validation_success == updated_count
+            return (updated_count > 0 and validation_success == updated_count
+                    and special_info_failed == 0)
         except Exception as e:
             self._log("===== 更新人员信息时发生严重错误 =====")
             self._log(f"错误详情: {str(e)}")
@@ -2231,6 +2446,8 @@ class ResumeGeneratorGUI(QMainWindow):
         threading.Thread(target=self._generate_worker, args=(bankname, person_names), daemon=True).start()
 
     def _generate_worker(self, bankname, person_names):
+        if isinstance(person_names, list):
+            person_names = normalize_emp_nos(person_names)
         try:
             # 步骤1：AdditionInfo 更新（同线程直接调用；原版的"开线程 + 等事件 + 额外sleep(1)"已去掉）
             self._log("【步骤1】开始执行AdditionInfo信息更新...")
@@ -2286,33 +2503,58 @@ class ResumeGeneratorGUI(QMainWindow):
                 self._log("错误: 未找到JSON文件，请先解析简历")
                 return
 
-            # 步骤4：模板（优先 xlsx，其次 docx）
-            template_dir = os.path.join(os.getcwd(), "template")
-            xlsx_template = os.path.join(template_dir, f"{bankname}_简历模板.xlsx")
-            docx_template = os.path.join(template_dir, f"{bankname}_简历模板.docx")
-            if os.path.exists(xlsx_template):
-                template_path = xlsx_template
-                self._log(f"【步骤4】找到Excel模板: {template_path}")
-            elif os.path.exists(docx_template):
-                template_path = docx_template
-                self._log(f"【步骤4】找到Word模板: {template_path}")
+            # 步骤4：统一模板解析（标准命名 + 历史子目录/别名）
+            template_dir = os.path.join(base_dir, "template")
+            template_path = resolve_bank_template(template_dir, bankname)
+            if template_path:
+                kind = "Excel" if template_path.lower().endswith('.xlsx') else "Word"
+                self._log(f"【步骤4】找到{kind}模板: {template_path}")
             else:
-                self._log(f"错误: 未找到银行特定模板，尝试查找: {bankname}_简历模板.xlsx 或 {bankname}_简历模板.docx")
+                self._log(f"错误: 未找到银行模板（含历史命名）: {bankname}")
                 show_info("提示", f"没有对应{bankname}的模板，请先配置银行简历模板")
                 return
 
             # 步骤5：批生成
             if batch_render_module and hasattr(batch_render_module, 'batch_generate_resumes'):
                 self._log(f"【步骤5】调用批生成功能，JSON目录: {modify_dir}，模板: {os.path.basename(template_path)}")
+                output_dir = os.path.join(base_dir, "output", bankname)
+                os.makedirs(output_dir, exist_ok=True)
+
+                def _output_snapshot():
+                    result = {}
+                    for name in os.listdir(output_dir):
+                        if name.lower().endswith(('.docx', '.xlsx')) and not name.startswith('~$'):
+                            path = os.path.join(output_dir, name)
+                            try:
+                                stat = os.stat(path)
+                                result[name] = (stat.st_mtime_ns, stat.st_size)
+                            except OSError:
+                                pass
+                    return result
+
+                before_outputs = _output_snapshot()
                 success_count, failed_count = batch_render_module.batch_generate_resumes(
                     json_files_dir=modify_dir,
                     template_path=template_path,
                     bankname=bankname,
                     person_names=person_names
                 )
-                self._update_progress(100)
-                self._log(f"===== 批生成完成！===== 成功: {success_count}，失败: {failed_count}")
-                self._log(f"输出目录: {os.path.join(os.getcwd(), 'output', bankname)}")
+                after_outputs = _output_snapshot()
+                changed_outputs = [n for n in after_outputs if before_outputs.get(n) != after_outputs[n]]
+                if success_count and not changed_outputs:
+                    # 后端部分分支在异常被吞掉后仍会累加成功数；以真实落盘变化兜底。
+                    self._log("[ERROR] 批处理报告成功，但输出目录没有新增/更新的简历文件")
+                    success_count = 0
+                    failed_count = max(failed_count, 1)
+                if success_count > 0:
+                    self._update_progress(100)
+                    self._log(f"===== 批生成完成！===== 成功: {success_count}，失败: {failed_count}")
+                    if failed_count:
+                        show_warning("部分完成", f"成功 {success_count} 份，失败 {failed_count} 份。请查看日志。")
+                else:
+                    self._log(f"===== 批生成未产出任何简历：成功 0，失败 {failed_count} =====")
+                    show_error("生成失败", "没有生成任何简历，请查看日志中的模板/数据错误。")
+                self._log(f"输出目录: {output_dir}")
 
                 if missing_employees:
                     still_missing = [n for n in missing_employees if n not in updated_employees]
@@ -2325,121 +2567,37 @@ class ResumeGeneratorGUI(QMainWindow):
                         for emp_no in updated_employees:
                             self._log(f"  - 员工编号: {emp_no}")
             else:
-                self._log("批生成模块不可用，使用备用生成逻辑")
-                self._save_selected_emp_numbers(person_names, None, bankname, person_names)
-        except Exception as e:
+                self._log("[ERROR] 批生成模块不可用，未写出任何简历")
+                show_error("生成失败", "批生成模块不可用，无法生成简历。请检查程序文件完整性。")
+        except BaseException as e:
             self._log("===== 生成简历过程中出错 =====")
             self._log(f"错误详情: {str(e)}")
             self._log(f"错误堆栈: {traceback.format_exc()}")
         finally:
             self._update_progress(0)
+            self._end_task("生成简历")
 
     def _save_selected_emp_numbers(self, emp_numbers, timestamp=None, bankname=None, person_names=None):
-        """保存选中的员工编号到文件
-        
-        Args:
-            emp_numbers: 员工编号列表
-            timestamp: 时间戳，如果为None则使用当前时间
-            bankname: 银行名称，如果为None则不执行后续操作
+        """原子保存选中的员工编号；只做名单持久化，绝不模拟“已生成简历”。
+
+        保留 bankname/person_names 形参仅为兼容旧调用。真正的渲染必须由
+        batch_render_from_docx 等后端完成并返回实际产出，不能在此处伪造成功。
         """
         try:
-            # 确保目录存在
+            numbers = list(emp_numbers) if emp_numbers == ["ALL"] else normalize_emp_nos(emp_numbers)
             config_dir = os.path.join(base_dir, "config")
             os.makedirs(config_dir, exist_ok=True)
-            
-            # 保存到默认文件（兼容旧版）
+            content = ",".join(numbers)
             default_path = os.path.join(config_dir, "selected_list.txt")
-            with open(default_path, 'w', encoding='utf-8') as f:
-                f.write(",".join(emp_numbers))
-            
-            # 如果提供了时间戳，保存到带时间戳的文件
+            atomic_write_text(default_path, content)
             if timestamp:
                 timestamp_path = os.path.join(config_dir, f"selected_list_{timestamp}.txt")
-                with open(timestamp_path, 'w', encoding='utf-8') as f:
-                    f.write(",".join(emp_numbers))
-                
+                atomic_write_text(timestamp_path, content)
                 self._log(f"已保存选中的员工编号到: {timestamp_path}")
             else:
                 self._log(f"已保存选中的员工编号到: {default_path}")
         except Exception as e:
             self._log(f"保存选中员工编号时出错: {str(e)}")
-        
-        # 如果没有提供bankname，不执行后续操作
-        if bankname is None:
-            return
-            
-        try:
-            # 从output/modify_json目录获取所有JSON文件
-            modify_dir = os.path.join(os.getcwd(), "output", "modify_json")
-            if not os.path.exists(modify_dir):
-                self._log(f"目录不存在: {modify_dir}")
-                return
-            
-            # 获取所有JSON文件
-            all_json_files = [f for f in os.listdir(modify_dir) if f.endswith('.json')]
-            
-            # 根据emp_numbers过滤JSON文件
-            if emp_numbers:
-                filtered_json_files = []
-                for json_file in all_json_files:
-                    # 从文件名中提取工号
-                    file_prefix = json_file.split('_')[0]
-                    if file_prefix in emp_numbers:
-                        filtered_json_files.append(json_file)
-                json_files = filtered_json_files
-                self._log(f"根据选中名单过滤后，共发现 {len(json_files)} 个匹配的JSON文件")
-            else:
-                json_files = all_json_files
-                self._log(f"共发现 {len(json_files)} 个JSON文件")
-            
-            if not json_files:
-                self._log("未找到匹配的JSON文件")
-                return
-            
-            # 设置输出目录
-            output_dir = os.path.join(os.getcwd(), "output", bankname)
-            os.makedirs(output_dir, exist_ok=True)
-            
-            # 生成简历（备用逻辑，当批生成模块不可用时使用）
-            success_count = 0
-            total_files = len(json_files)
-            
-            for i, json_file in enumerate(json_files):
-                json_path = os.path.join(modify_dir, json_file)
-                
-                try:
-                    # 读取JSON数据
-                    with open(json_path, 'r', encoding='utf-8') as f:
-                        data = json.load(f)
-                    
-                    # 获取要处理的人员
-                    # 由于我们已经根据工号过滤了JSON文件，这里可以处理文件中的所有人员
-                    valid_names = list(data.keys())
-                    
-                    # 生成每个人员的简历
-                    for person_name in valid_names:
-                        # 生成文件名
-                        current_date = datetime.now().strftime("%Y%m%d")
-                        output_filename = f"{bankname}人员简历_{person_name}_{current_date}.docx"
-                        output_path = os.path.join(output_dir, output_filename)
-                        
-                        # 模拟生成过程
-                        self._log(f"生成简历: {person_name} -> {output_filename}")
-                        
-                        # 更新进度
-                        progress = ((i + 1) / total_files) * 100
-                        self._update_progress(int(progress))
-                        
-                        success_count += 1
-                        
-                except Exception as e:
-                    self._log(f"处理文件 {json_file} 时出错: {str(e)}")
-            
-            self._log(f"简历生成完成！成功生成 {success_count} 份简历")
-            self._log(f"输出目录: {output_dir}")
-            
-        except Exception as e:
-            self._log(f"生成简历过程中出错: {str(e)}")
 
 
     def _update_missing_employee_json(self, emp_no):
@@ -2474,7 +2632,6 @@ class ResumeGeneratorGUI(QMainWindow):
             
             # 使用主程序中已选择的简历文件夹路径
             resume_folder = ""
-            resume_folder_param = []
             
             # 检查是否有special_resume_folder变量(在特殊更新对话框中选择的)
             if hasattr(self, 'special_resume_folder'):
@@ -2483,7 +2640,8 @@ class ResumeGeneratorGUI(QMainWindow):
             # 如果没有特殊更新对话框中的文件夹，检查resume_file_path变量
             if not resume_folder or not os.path.exists(resume_folder):
                 if hasattr(self, 'resume_file_path'):
-                    resume_folder = os.path.dirname(self.resume_file_path.get()) if self.resume_file_path.get() else ""
+                    # resume_file_path 本身就是简历文件夹，不能再取 dirname 变成其父目录。
+                    resume_folder = self.resume_file_path.get() if self.resume_file_path.get() else ""
                 
                 # 如果还是没有，尝试默认的简历文件夹
                 if not resume_folder or not os.path.exists(resume_folder):
@@ -2491,51 +2649,36 @@ class ResumeGeneratorGUI(QMainWindow):
                     if os.path.exists(default_resume_folder):
                         resume_folder = default_resume_folder
             
-            # 添加简历文件夹参数
-            if resume_folder and os.path.exists(resume_folder):
-                resume_folder_param = ["--word", resume_folder]
-                self._log(f"使用简历文件夹: {resume_folder}")
-            
-            # 调用update_specific_jsons.py更新简历和信息JSON
-            # 修复批处理脚本路径并添加打包提示
-            batch_render_script = os.path.join(base_dir, 'package', 'functions', 'batch_render_from_docx.py')
-            if not os.path.exists(batch_render_script):
-                error_msg = f"错误: 未找到批处理脚本 {batch_render_script}\n请使用以下命令打包: pyinstaller --add-data 'batch_render_from_docx.py;.' resume_gui.py"
-                show_error("文件缺失", error_msg)
-                return
-            cmd = [
-                sys.executable,
-                batch_render_script,
-                "3",  # 同时更新简历和信息JSON
-                emp_no,
-                "--excel",
-                info_file
-            ]
-            cmd.extend(resume_folder_param)
-            
-            self._log(f"正在执行更新脚本: {' '.join(cmd)}")
-            
-            # 执行命令
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                shell=True,  # 在Windows上使用shell=True可能更可靠
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)  # 避免弹出黑色控制台窗口
-            )
-            
-            # 检查输出
-            if result.returncode == 0:
-                self._log(f"员工 {emp_no} 的JSON文件更新成功")
-                # 检查更新后的文件是否存在
-                modify_dir = os.path.join(os.getcwd(), "output", "modify_json")
-                json_files = [f for f in os.listdir(modify_dir) if f.startswith(emp_no.zfill(5)) and f.endswith('.json')]
-                return len(json_files) > 0
-            else:
-                self._log(f"员工 {emp_no} 的JSON文件更新失败")
-                self._log(f"错误输出: {result.stderr}")
+            if not resume_folder or not os.path.isdir(resume_folder):
+                self._log("[ERROR] 缺少可用的简历源文件夹，无法为缺失 JSON 的员工重新解析")
                 return False
-                
+            self._log(f"使用简历文件夹: {resume_folder}")
+
+            # 进程内直接调用真正的更新服务。旧实现错误地启动批渲染脚本并
+            # 传入 update_specific_jsons 的参数，必然退出；frozen 下也不该
+            # 用 sys.executable 去执行 .py 文件。
+            normalized = normalize_emp_no(emp_no)
+            from package.functions.excel_2_info_json import convert_excel_to_json
+            from package.functions import update_specific_jsons as update_module
+            excel_data = convert_excel_to_json(info_file)
+            if not excel_data:
+                self._log("[ERROR] 人员信息 Excel 没有可读取的数据，无法补齐 JSON")
+                return False
+            modify_dir = os.path.join(base_dir, "output", "modify_json")
+            os.makedirs(modify_dir, exist_ok=True)
+            updated_count = update_module.update_resume_jsons(
+                [normalized], excel_data,
+                base_dir=os.path.join(base_dir, "output"),
+                word_dir=resume_folder,
+            )
+            candidates = [f for f in os.listdir(modify_dir)
+                          if f.startswith(normalized + "_") and f.endswith(".json")]
+            if updated_count and candidates:
+                self._log(f"已补齐员工 {normalized} 的简历 JSON: {', '.join(candidates)}")
+                return True
+            self._log(f"[ERROR] 未能补齐员工 {normalized} 的简历 JSON（更新的文件数: {updated_count}）")
+            return False
+
         except Exception as e:
             self._log(f"更新员工 {emp_no} 的JSON文件时出错: {str(e)}")
             return False
@@ -2621,6 +2764,8 @@ class ResumeGeneratorGUI(QMainWindow):
         if not info_file:
             show_error("错误", "请选择人员信息文件")
             return
+        if not self._begin_task("特殊更新"):
+            return
 
         out = self.output_text
         out.clear()
@@ -2630,41 +2775,31 @@ class ResumeGeneratorGUI(QMainWindow):
             self._ui(lambda: self._append_text(out, message))
 
         def execute_command():
+            result = None
             try:
-                update_module = None
-                try:
-                    update_module = _load_pkg_module("update_specific_jsons")
-                    if update_module is None:
-                        log_output("错误: 未找到update_specific_jsons.py文件")
-                        return
-                    if hasattr(update_module, 'main'):
-                        import io
-                        old_stdout = sys.stdout
-                        sys.stdout = io.StringIO()      # 捕获输出
-                        original_argv = sys.argv.copy()
-                        try:
-                            sys.argv = [sys.argv[0], str(update_option), employee_numbers, "--excel", info_file]
-                            if resume_folder:
-                                sys.argv.extend(["--word", resume_folder])
-                            log_output("正在执行更新操作...")
-                            update_module.main()
-                            output = sys.stdout.getvalue()
-                            for line in output.split('\n'):
-                                if line.strip():
-                                    log_output(line.strip())
-                        except Exception as e:
-                            log_output(f"错误: 更新操作执行出错: {str(e)}")
-                            log_output(traceback.format_exc())
-                        finally:
-                            sys.argv = original_argv
-                            sys.stdout = old_stdout
-                    else:
-                        log_output("错误: update_specific_jsons模块没有main函数")
-                except Exception as e:
-                    log_output(f"错误: 导入或执行update_specific_jsons模块时出错: {str(e)}")
-                    log_output(traceback.format_exc())
+                update_module = _load_pkg_module("update_specific_jsons")
+                if update_module is None or not hasattr(update_module, 'run_update'):
+                    log_output("错误: update_specific_jsons服务模块不可用")
+                    return
+                log_output("正在执行更新操作...")
+                result = update_module.run_update(
+                    update_option, employee_numbers, info_file,
+                    word_dir=resume_folder or "",
+                    base_dir=os.path.join(base_dir, "output"),
+                    log_func=log_output,
+                )
+            except BaseException as e:
+                log_output(f"错误: 更新操作执行出错: {type(e).__name__}: {e}")
+                log_output(traceback.format_exc())
             finally:
-                log_output("\n更新完成！")
+                self._end_task("特殊更新")
+                if isinstance(result, dict):
+                    log_output(
+                        "\n更新成功。" if result.get("success")
+                        else "\n未更新任何文件，请检查工号/Excel/简历文件是否匹配。"
+                    )
+                else:
+                    log_output("\n更新失败，请查看上方错误信息。")
 
         threading.Thread(target=execute_command, daemon=True).start()
 
@@ -2704,6 +2839,8 @@ class ResumeGeneratorGUI(QMainWindow):
         if not resume_folder or not os.path.exists(resume_folder):
             show_error("错误", "请选择有效的简历文件夹")
             return
+        if not self._begin_task("文档预处理"):
+            return
         self.preprocess_log.clear()
         self._log("启动简历预处理工具...")
         threading.Thread(target=self._preprocess_thread, args=(resume_folder,), daemon=True).start()
@@ -2732,6 +2869,7 @@ class ResumeGeneratorGUI(QMainWindow):
             # 转换每个doc文件
             success_count = 0
             failed_count = 0
+            reported_docs = set()
             
             # 使用批处理函数进行转换，显著提高速度
             if hasattr(doc_converter, 'batch_convert_docs_to_docx') and doc_files:
@@ -2750,19 +2888,20 @@ class ResumeGeneratorGUI(QMainWindow):
                     
                     # 处理转换结果
                     for doc_path, docx_path, success in results:
+                        reported_docs.add(os.path.normcase(os.path.abspath(doc_path)))
                         file_name = os.path.basename(doc_path)
-                        if success and docx_path and os.path.exists(docx_path):
-                            # 删除原doc文件
-                            try:
-                                os.remove(doc_path)
-                                success_count += 1
-                                self._preprocess_log(f"[OK] 已转换并删除原文件: {file_name}")
-                            except Exception as e:
-                                self._preprocess_log(f"[WARNING] 转换成功但无法删除原文件 {file_name}: {str(e)}")
-                                success_count += 1
+                        if success and docx_path and is_valid_docx(docx_path):
+                            success_count += 1
+                            self._preprocess_log(f"[OK] 已转换并校验通过（原文件保留）: {file_name}")
                         else:
                             failed_count += 1
-                            self._preprocess_log(f"[ERROR] 转换失败: {file_name}")
+                            self._preprocess_log(f"[ERROR] 转换失败或产物校验不通过（原文件保留）: {file_name}")
+                    # 后端初始化失败可能直接返回 []，必须把未回报的输入计入失败，
+                    # 不能把“没有任何结果”误报为“失败 0 个”。
+                    for doc_path in batch_files:
+                        if os.path.normcase(os.path.abspath(doc_path)) not in reported_docs:
+                            failed_count += 1
+                            self._preprocess_log(f"[ERROR] 转换器未返回结果（原文件保留）: {os.path.basename(doc_path)}")
             else:
                 # 降级使用单文件转换（兼容旧版本）
                 for i, doc_file in enumerate(doc_files, 1):
@@ -2773,11 +2912,9 @@ class ResumeGeneratorGUI(QMainWindow):
                         output_dir = os.path.dirname(doc_file)
                         result = doc_converter.convert_doc_to_docx(doc_file, output_dir=output_dir)
                         
-                        if result and os.path.exists(result):
-                            # 删除原doc文件
-                            os.remove(doc_file)
+                        if result and is_valid_docx(result):
                             success_count += 1
-                            self._preprocess_log(f"[OK] 已转换并删除原文件: {os.path.basename(doc_file)}")
+                            self._preprocess_log(f"[OK] 已转换并校验通过（原文件保留）: {os.path.basename(doc_file)}")
                         else:
                             failed_count += 1
                             self._preprocess_log(f"[ERROR] 转换失败: {os.path.basename(doc_file)}")
@@ -2790,13 +2927,20 @@ class ResumeGeneratorGUI(QMainWindow):
             self._preprocess_log(f"[INFO] 成功: {success_count} 个文件")
             self._preprocess_log(f"[INFO] 失败: {failed_count} 个文件")
             
-            # 显示完成消息
-            self._ui(lambda: show_info("完成", f"预处理完成!\n成功: {success_count} 个文件\n失败: {failed_count} 个文件"))
+            # 显示结果：有失败时不使用“完成”这种容易误解为全部成功的标题。
+            if failed_count:
+                self._ui(lambda: show_warning("预处理部分失败",
+                                             f"成功: {success_count} 个文件\n失败: {failed_count} 个文件\n原始 .doc 均已保留。"))
+            else:
+                self._ui(lambda: show_info("预处理完成",
+                                           f"成功: {success_count} 个文件\n失败: {failed_count} 个文件\n原始 .doc 均已保留。"))
             
         except Exception as e:
             error_msg = f"预处理过程中出错: {str(e)}"
             self._preprocess_log(f"[ERROR] {error_msg}")
             self._ui(lambda: show_error("错误", error_msg))
+        finally:
+            self._end_task("文档预处理")
 
 
     def _preprocess_log(self, message):
@@ -2895,12 +3039,12 @@ class ResumeGeneratorGUI(QMainWindow):
                 # 解析文件名格式: XX银行人员简历_人员名称_20251120.docx
                 try:
                     basename = os.path.splitext(filename)[0]
-                    parts = basename.split('_')
-                    if len(parts) >= 3:
-                        date_str = parts[2]
-                        # 验证日期格式
-                        if len(date_str) == 8 and date_str.isdigit():
-                            dates.add(date_str)
+                    parts = basename.rsplit('_', 2)
+                    # 只识别程序生成的人员简历；跳过“_合并_日期”产物，避免把
+                    # 合并结果再当源简历参与下一次合并/删除。
+                    if (len(parts) == 3 and parts[2].isdigit() and len(parts[2]) == 8
+                            and parts[1] != '合并'):
+                        dates.add(parts[2])
                 except Exception as e:
                     self._merge_log(f"解析文件名失败: {filename}, 错误: {str(e)}")
             
@@ -2937,6 +3081,13 @@ class ResumeGeneratorGUI(QMainWindow):
             return
         if target_date in ["请先选择文件夹", "未找到有效日期"]:
             show_error("错误", "请选择目标日期")
+            return
+        with self._task_guard:
+            busy = self._active_task
+        if busy:
+            show_warning("任务进行中", f"“{busy}”正在执行，请完成后再合并。")
+            return
+        if not self._begin_task("合并简历文件"):
             return
         self._merge_log("开始执行文件合并...")
         self._update_merge_progress(0)
@@ -3006,6 +3157,8 @@ class ResumeGeneratorGUI(QMainWindow):
             import traceback
             self._merge_log(traceback.format_exc())
             show_error("错误", error_msg)
+        finally:
+            self._end_task("合并简历文件")
 
 
     def _merge_log(self, message):
@@ -3037,14 +3190,22 @@ class ResumeGeneratorGUI(QMainWindow):
         if target_date in ["请先选择文件夹", "未找到有效日期"]:
             show_error("错误", "请先选择目标日期")
             return
+        with self._task_guard:
+            busy = self._active_task
+        if busy:
+            show_warning("任务进行中", f"“{busy}”正在执行，请完成后再删除。")
+            return
         
         # 查找对应日期的文件
         files_to_delete = []
         for root, _, files in os.walk(folder_path):
             for file in files:
                 if file.lower().endswith('.docx') and not file.startswith('~$'):
-                    # 检查文件名是否包含目标日期
-                    if f"_{target_date}.docx" in file:
+                    # 只匹配“银行前缀_姓名_20251201.docx”的源简历，排除合并产物
+                    # 及名称里偶然出现日期的其他 docx。
+                    parts = os.path.splitext(file)[0].rsplit('_', 2)
+                    if (len(parts) == 3 and parts[2] == target_date
+                            and parts[2].isdigit() and parts[1] != '合并'):
                         files_to_delete.append(os.path.join(root, file))
         
         if not files_to_delete:
@@ -3186,8 +3347,7 @@ class ResumeGeneratorGUI(QMainWindow):
                 updated = {key: {'title': tab_title, 'content': text_widgets[key].toPlainText().strip()}
                            for key, tab_title in tabs}
                 os.makedirs(os.path.dirname(config_path), exist_ok=True)
-                with open(config_path, 'w', encoding='utf-8') as f:
-                    json.dump(updated, f, ensure_ascii=False, indent=2)
+                atomic_write_json(config_path, updated, indent=2)
                 show_info("保存成功", "示例内容已保存到配置文件")
                 self._log(f"示例内容已更新并保存到 {config_path}")
             except Exception as e:
@@ -3281,6 +3441,10 @@ def check_instance():
 
 def main():
     global _bridge, _main_window
+    smoke_mode = '--smoke-test' in sys.argv
+    if smoke_mode:
+        # 仅供 CI/打包审阅验证 bundle 可启动：不进入后台任务、不占用单实例端口。
+        sys.argv = [arg for arg in sys.argv if arg != '--smoke-test']
     if hasattr(Qt, "AA_EnableHighDpiScaling"):
         QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     if hasattr(Qt, "AA_UseHighDpiPixmaps"):
@@ -3291,14 +3455,30 @@ def main():
     _bridge = _Bridge()
     sys.excepthook = _excepthook
 
-    if not check_instance():
+    if not smoke_mode and not check_instance():
         show_error("错误", "简历生成器已在运行中，请不要重复启动！")
         return 0
 
+    _seed_portable_data()
     win = ResumeGeneratorGUI()
     _main_window = win
     win.show()
     app.processEvents()
+    if smoke_mode:
+        # 顺带验证被隐藏导入的打包模块可以从 PYZ 导入（不读取任何真实简历）。
+        import importlib
+        for module_name in (
+            "package.functions.doc_2_json", "package.functions.doc_2_json_alter",
+            "package.functions.doc_converter", "package.functions.render_from_docx",
+            "package.functions.render_2_excel", "package.functions.batch_render_from_docx",
+            "package.functions.update_specific_jsons", "package.functions.add_special_info",
+            "package.functions.merge_files", "package.functions.preview_server",
+            "package.functions.get_emp_list", "package.utils.excel_reader",
+        ):
+            importlib.import_module(module_name)
+        print("RESUME_GUI_SMOKE_OK", "optimized-ui", flush=True)
+        QTimer.singleShot(150, app.quit)
+        return app.exec_()
     win.initialize_backend()        # 窗口先出来，再加载后台模块
     return app.exec_()
 

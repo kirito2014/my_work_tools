@@ -8,6 +8,8 @@
 import os
 import sys
 import json
+import tempfile
+import shutil
 from datetime import datetime
 
 # 处理PyInstaller打包后的路径问题
@@ -20,9 +22,14 @@ if getattr(sys, 'frozen', False):
 else:
     # 开发环境
     current_file = os.path.abspath(__file__)
-    project_root = os.path.dirname(current_file)
+    # 当前文件位于 <root>/package/functions/，项目根目录需要上溯三层。
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_file)))
     base_dir = project_root
 sys.path.append(project_root)
+
+from package.utils.safety import (
+    normalize_emp_no, normalize_emp_nos, atomic_write_json, is_valid_docx,
+)
 
 # 导入doc_converter模块
 doc_converter = None
@@ -206,6 +213,8 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
     
     # 获取所有JSON文件
     all_json_files = [f for f in os.listdir(json_files_dir) if f.endswith('.json')]
+    if isinstance(person_names, (list, tuple, set)):
+        person_names = normalize_emp_nos(person_names)
     
     # 根据person_names过滤JSON文件
     if person_names != "all":
@@ -265,7 +274,9 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
                     for person_name in data_to_use.keys():
                         all_person_names.append(person_name)
                         person_data = {person_name: data_to_use[person_name]}
-                        temp_json_file = os.path.join(temp_dir, f"{person_name}.json")
+                        # 用序号命名临时文件：同名不同工号的人员不能互相覆盖，
+                        # 姓名中的路径分隔符也不应影响临时文件位置。
+                        temp_json_file = os.path.join(temp_dir, f"{len(all_person_names):05d}.json")
                         
                         with open(temp_json_file, 'w', encoding='utf-8') as f:
                             json.dump(person_data, f, ensure_ascii=False, indent=4)
@@ -353,7 +364,7 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
                 
                 # 调用render_from_docx模块处理文件
                 # 由于我们已经根据工号过滤了JSON文件，处理文件时应该处理其中的所有人员
-                render_module.process_json_data(
+                rendered = render_module.process_json_data(
                     json_data=data_to_process_path,  # 传递文件路径（原始或转换后的临时文件）
                     template_path=template_path,
                     input_file=None,  # 批量生成时不需要input_file
@@ -361,8 +372,12 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
                     person_names="all",  # 处理文件中的所有人员
                     bankname=bankname
                 )
-                success_count += 1
-                print(f"  - 处理完成")
+                if rendered is True:
+                    success_count += 1
+                    print(f"  - 处理完成")
+                else:
+                    failed_count += 1
+                    print(f"  - 处理未成功（未产出完整简历）")
                 
                 # 清理临时文件
                 if 'temp_json_path' in locals() and os.path.exists(temp_json_path):
@@ -492,6 +507,83 @@ def batch_process_resumes(input_folder, template_path, bankname):
     print(f"转换文件数: {converted_files}")
     print(f"处理失败: {failed_files}")
     print(f"JSON目录: {os.path.join(project_root, 'output', 'modify_json')}")
+
+def parse_resumes_in_folder(input_folder):
+    """命令行入口使用的解析步骤：把输入目录简历可靠地转成 modify_json。
+
+    与 GUI 对齐：主解析异常/无效时调用备用内存接口；仅校验通过后原子写入；
+    每次转换使用系统临时目录并在 finally 清理；返回真实成功/失败计数。
+    """
+    stats = {"total": 0, "success": 0, "failed": 0}
+    if not os.path.isdir(input_folder):
+        print(f"错误: 输入路径 '{input_folder}' 不是有效的文件夹")
+        return stats
+    modify_dir = os.path.join(base_dir, "output", "modify_json")
+    os.makedirs(modify_dir, exist_ok=True)
+    resume_files = []
+    for root, dirs, files in os.walk(input_folder):
+        dirs[:] = [d for d in dirs if d not in ("temp_converted", "temp", "__pycache__")]
+        for filename in files:
+            if filename.lower().endswith((".doc", ".docx")) and not filename.startswith("~$"):
+                if os.path.splitext(filename)[0].endswith("_已转换"):
+                    continue
+                resume_files.append(os.path.join(root, filename))
+    resume_files.sort(key=lambda p: p.lower())
+    stats["total"] = len(resume_files)
+    for index, file_path in enumerate(resume_files, 1):
+        print(f"[{index}/{len(resume_files)}] {os.path.basename(file_path)}")
+        temp_root = None
+        try:
+            processed_path = file_path
+            if file_path.lower().endswith(".doc"):
+                if doc_converter is None:
+                    raise RuntimeError("doc_converter模块不可用")
+                temp_root = tempfile.mkdtemp(prefix="batch_convert_")
+                processed_path = doc_converter.convert_doc_to_docx(file_path, temp_root)
+            if not processed_path or not is_valid_docx(processed_path):
+                raise RuntimeError("转换/原始 docx 结构校验失败")
+
+            stem = os.path.splitext(os.path.basename(file_path))[0]
+            parts = stem.split("+")
+            if len(parts) >= 2:
+                emp_no = normalize_emp_no(parts[0])
+                json_filename = f"{parts[0]}_{parts[1]}_人员简历.json"
+            else:
+                emp_no = "unknown"
+                json_filename = f"{stem}.json"
+            result = None
+            try:
+                raw = dj.extract_resume_universal(processed_path)
+                if raw:
+                    result = dj.convert_to_template_format(raw, emp_no)
+            except Exception as exc:
+                print(f"  主解析异常: {type(exc).__name__}: {exc}")
+            valid, missing = check_json_data_validity(result) if isinstance(result, dict) else (False, "无结果")
+            if not valid and dj_alter:
+                try:
+                    alt = dj_alter.extract_resume_alt(processed_path, write_file=False)
+                    if isinstance(alt, dict):
+                        alt_valid, alt_missing = check_json_data_validity(alt)
+                        if alt_valid:
+                            result, valid = alt, True
+                        else:
+                            print(f"  备用解析仍无效: {alt_missing}")
+                except Exception as exc:
+                    print(f"  备用解析异常: {exc}")
+            if not valid:
+                raise RuntimeError(f"解析结果验证失败: {missing}")
+            atomic_write_json(os.path.join(modify_dir, json_filename), result, indent=4)
+            stats["success"] += 1
+            print(f"  [OK] {json_filename}")
+        except Exception as exc:
+            stats["failed"] += 1
+            print(f"  [ERROR] {exc}")
+        finally:
+            if temp_root:
+                shutil.rmtree(temp_root, ignore_errors=True)
+    print(f"解析完成: 成功 {stats['success']}, 失败 {stats['failed']}, 总计 {stats['total']}")
+    return stats
+
 
 def batch_modify_json(input_folder, excel_file=None):
     """
@@ -741,10 +833,15 @@ if __name__ == "__main__":
     print(f"模板文件: {template_path}")
     print(f"银行名称: {bankname}")
     
-    # 首先处理文件（转换doc到docx）
-    batch_process_resumes(input_folder, template_path, bankname)
-    
+    # 先把输入 Word 真正解析为 modify_json（旧版这里只做了一半转换）。
+    parse_stats = parse_resumes_in_folder(input_folder)
+    if parse_stats["total"] == 0 or parse_stats["success"] == 0:
+        print("没有成功解析任何简历，停止生成。")
+        sys.exit(1)
+
     # 然后批量生成简历
     modify_json_dir = os.path.join(base_dir, 'output', 'modify_json')
     print(f"\n开始批量生成简历...")
-    batch_generate_resumes(modify_json_dir, template_path, bankname)
+    success_count, failed_count = batch_generate_resumes(modify_json_dir, template_path, bankname)
+    if success_count == 0 or failed_count > 0:
+        sys.exit(1)

@@ -41,6 +41,7 @@ else:
     base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 # 添加项目根目录到Python路径，以便能够导入package模块
 sys.path.append(base_dir)
+from package.utils.safety import atomic_write_json
 
 '''
 功能: 判断是否docx文件（通过文件头magic number）
@@ -66,15 +67,19 @@ def check_file_format(file_path):
     """
     if not os.path.exists(file_path):
         logger.error(f"文件不存在: {file_path}")
-        return False
+        return False, file_path
     
     # 检查是否为docx格式
     if not file_path.lower().endswith('.docx'):
         logger.warning(f"文件不是docx格式: {file_path}")
         # 尝试调用doc_converter进行格式转换
         try:
-            from . import doc_converter
-            converted_file = doc_converter.convert_to_docx(file_path)
+            try:
+                from package.functions import doc_converter
+            except ImportError:
+                from . import doc_converter
+            # doc_converter 只有 convert_doc_to_docx（旧代码的 convert_to_docx 不存在）。
+            converted_file = doc_converter.convert_doc_to_docx(file_path)
             if converted_file:
                 logger.info(f"文件已转换为docx格式: {converted_file}")
                 return True, converted_file
@@ -701,15 +706,17 @@ def extract_project_experience(doc):
     
     return project_experience
 
-def extract_resume_alt(file_path):
+def extract_resume_alt(file_path, write_file=True, output_file=None):
     """
     备用简历数据提取函数 - 只传入简历路径
     
     Args:
         file_path: 简历文件路径
     
-    Returns:
-        bool: 是否成功提取
+    Args:
+        write_file: True 时保持旧行为写盘并返回 bool；False 时返回模板格式 dict，
+                    供 GUI 在内存校验后自行原子写回，避免“备用写到别处”的契约错位。
+        output_file: write_file=True 时可指定的目标 JSON 路径。
     """
     try:
         # 处理PyInstaller打包后的路径问题
@@ -776,13 +783,13 @@ def extract_resume_alt(file_path):
         
         # 获取人员姓名
         person_name = list(template_formatted_data.keys())[0]
+
+        # 纯数据接口：不写盘、不决定输出文件名，由调用方统一校验和原子替换。
+        if not write_file:
+            return template_formatted_data
         
-        # 输出结果
-        print(f"【{person_name}的简历 - 原始提取数据】")
-        print(json.dumps(raw_resume_data, ensure_ascii=False, indent=4))
-        
-        print(f"\n【{person_name}的简历 - 模板格式数据】")
-        template_json = json.dumps(template_formatted_data, ensure_ascii=False, indent=4)
+        # 不再把整份含真实姓名/证件/工作经历的 JSON 打到控制台；只保留简短状态。
+        print(f"备用解析完成，人员字段数: {len(template_formatted_data.get(person_name, {}))}")
         
         # 创建输出目录
         #original_dir = os.path.join(base_dir, "output", "original_json")
@@ -808,9 +815,8 @@ def extract_resume_alt(file_path):
         # print(f"[OK] 已保存{person_name}的简历原始提取数据到：{raw_output_filename}")
         
         # 保存模板格式数据（文件名格式：工号_姓名_人员简历.json）
-        modify_output_filename = os.path.join(modify_dir, json_filename)
-        with open(modify_output_filename, "w", encoding="utf-8") as f:
-            f.write(template_json)
+        modify_output_filename = output_file or os.path.join(modify_dir, json_filename)
+        atomic_write_json(modify_output_filename, template_formatted_data, indent=4)
         print(f"[OK] 已保存{person_name}的简历模板格式数据到：{modify_output_filename}")
         
         return True

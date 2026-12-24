@@ -1,5 +1,4 @@
 import os
-import pandas as pd
 import xlrd
 from openpyxl import load_workbook
 
@@ -41,6 +40,28 @@ class ExcelReader:
         else:
             raise ValueError(f"不支持的文件类型: {self.file_type}")
 
+    def read_first_sheet(self):
+        """读取第一个工作表（替代 pandas.read_excel 无 sheet_name 的路径）。"""
+        if self.file_type == "xls":
+            workbook = xlrd.open_workbook(self.file_path)
+            sheet = workbook.sheet_by_index(0)
+            headers = sheet.row_values(0) if sheet.nrows else []
+            data = [sheet.row_values(i) for i in range(1, sheet.nrows)]
+            return {"headers": headers, "data": data}
+        workbook = load_workbook(self.file_path, read_only=True, data_only=True)
+        try:
+            ws = workbook.active
+            rows = ws.iter_rows(values_only=True)
+            try:
+                headers = list(next(rows))
+            except StopIteration:
+                return {"headers": [], "data": []}
+            data = [list(row) for row in rows
+                    if any(cell is not None and str(cell).strip() != "" for cell in row)]
+            return {"headers": headers, "data": data}
+        finally:
+            workbook.close()
+
     def _read_xls(self, sheet_name):
         """
         读取.xls文件中的数据。
@@ -75,16 +96,22 @@ class ExcelReader:
         :return: 包含标题行和数据行的字典。
         """
         try:
-            # 使用pandas读取.xlsx或.xlsm文件
-            df = pd.read_excel(self.file_path, sheet_name=sheet_name)
-
-            # 获取标题行
-            headers = df.columns.tolist()
-
-            # 获取数据行
-            data = df.values.tolist()
-
-            return {"headers": headers, "data": data}
+            # 使用 openpyxl 只读方式，避免为读取 Excel 绑定整套 pandas/numpy。
+            workbook = load_workbook(self.file_path, read_only=True, data_only=True)
+            try:
+                if sheet_name not in workbook.sheetnames:
+                    raise KeyError(f"未找到工作表: {sheet_name}")
+                worksheet = workbook[sheet_name]
+                rows = worksheet.iter_rows(values_only=True)
+                try:
+                    headers = list(next(rows))
+                except StopIteration:
+                    return {"headers": [], "data": []}
+                data = [list(row) for row in rows
+                        if any(cell is not None and str(cell).strip() != "" for cell in row)]
+                return {"headers": headers, "data": data}
+            finally:
+                workbook.close()
 
         except Exception as e:
             raise ValueError(f"读取.xlsx文件时出错: {e}")

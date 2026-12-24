@@ -16,8 +16,10 @@
 import os
 import sys
 import threading
-import subprocess
 import traceback
+import json
+import secrets
+import tempfile
 from datetime import datetime
 
 from PyQt5.QtCore import Qt, pyqtSignal
@@ -36,10 +38,6 @@ else:
     base_dir = os.path.dirname(os.path.abspath(__file__))
 
 check_dir = os.path.join(base_dir, "output", "checkExcel")
-
-# 进程内调用 main() 需要临时改写 sys.argv / sys.stdout，用锁串行化
-_ARGV_LOCK = threading.Lock()
-
 
 def _box(parent, icon, title, text, buttons):
     box = QMessageBox(icon, title, text, buttons, parent)
@@ -151,6 +149,9 @@ class ResumeValidationDialog(QDialog):
             self.folder_edit.setText(os.path.normpath(folder))
 
     def _start_validation(self):
+        if self._thread is not None and self._thread.is_alive():
+            _box(self, QMessageBox.Information, "请稍候", "上一轮校验仍在进行中。", QMessageBox.Ok).exec_()
+            return
         folder_path = self.folder_edit.text().strip()
         if not folder_path or not os.path.isdir(folder_path):
             _box(self, QMessageBox.Critical, "错误", "请先选择有效的文件夹", QMessageBox.Ok).exec_()
@@ -161,59 +162,91 @@ class ResumeValidationDialog(QDialog):
             return
 
         self.log_text.clear()
-        # 删除现有的校验结果文件
-        if os.path.exists(self.check_result_file):
-            try:
-                os.remove(self.check_result_file)
-                self._log(f"已删除现有校验结果文件: {self.check_result_file}")
-            except Exception as e:
-                _box(self, QMessageBox.Warning, "警告", f"无法删除现有文件: {str(e)}", QMessageBox.Ok).exec_()
+        # 每轮独立结果文件，避免与旧任务/另一实例互相追加、删除或覆盖。
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.check_result_file = os.path.join(check_dir, f"check_result_{stamp}_{secrets.token_hex(3)}.xlsx")
+        self._log(f"本轮结果文件: {self.check_result_file}")
 
         self.progress_bar.setValue(0)
         self.progress_label.setText("开始校验...")
         self.start_button.setEnabled(False)
         self.cancel_button.setEnabled(True)
+        self.folder_edit.setEnabled(False)
 
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._validation_thread,
-                                        args=(folder_path, json_files, self._stop_event), daemon=True)
+                                        args=(folder_path, json_files, self._stop_event,
+                                              self.check_result_file), daemon=True)
         self._thread.start()
 
     # ------------------------------------------------------------------
     # 校验线程
     # ------------------------------------------------------------------
-    def _validation_thread(self, folder_path, json_files, stop_event):
+    def _validation_thread(self, folder_path, json_files, stop_event, result_file):
         total = len(json_files)
-        success_count = error_count = 0
+        passed_count = invalid_count = processing_error_count = 0
         cancelled = False
+        report_rows = []
+        module = self._get_check_module()
+        if module is None or not hasattr(module, 'validate_resume_data'):
+            self._log("校验模块不可用或版本过旧（缺少 validate_resume_data）。")
+            self._emit(self.sig_done, False, 0, total, total)
+            return
+
         for index, json_file in enumerate(json_files):
             if stop_event.is_set():
                 cancelled = True
                 self._log("校验已取消")
                 break
             self._log(f"正在校验: {json_file}")
+            full_path = os.path.join(folder_path, json_file)
             try:
-                returncode, _out, err = self._run_check(os.path.join(folder_path, json_file))
-                if returncode == 0:
-                    success_count += 1
-                    self._log(f"{json_file} 校验成功")
+                with open(full_path, 'r', encoding='utf-8') as stream:
+                    data = json.load(stream)
+                # 直接调用纯函数校验，不改 sys.argv/stdout，不按 exit code 论“合格”。
+                file_errors = module.validate_resume_data(data, stop_event)
+                if file_errors:
+                    invalid_count += 1
+                    for row in file_errors:
+                        item = dict(row)
+                        item["来源文件"] = json_file
+                        report_rows.append(item)
+                    self._log(f"{json_file}: 有错误（{len(file_errors)} 人存在校验问题）")
                 else:
-                    error_count += 1
-                    self._log(f"{json_file} 校验失败")
-                    self._log(f"错误信息: {err}")
+                    passed_count += 1
+                    self._log(f"{json_file}: 通过（无校验错误）")
+            except InterruptedError:
+                cancelled = True
+                self._log("校验已取消")
+                break
             except Exception as e:
-                error_count += 1
-                self._log(f"{json_file} 校验异常: {str(e)}")
+                processing_error_count += 1
+                report_rows.append({
+                    "人员名称": "（文件读取/程序异常）",
+                    "校验结果": f"{type(e).__name__}: {e}",
+                    "来源文件": json_file,
+                })
+                self._log(f"{json_file}: 校验异常: {type(e).__name__}: {e}")
             self._emit(self.sig_progress, index + 1, total)
 
+        # 即使中途取消也保存已得出的结果，便于用户查看已处理部分。
+        report_ok = True
+        try:
+            self._save_report(report_rows, result_file)
+            self._log(f"校验结果已保存至: {result_file}")
+        except Exception as exc:
+            report_ok = False
+            self._log(f"保存校验结果失败: {exc}")
+
         if not cancelled:
-            self._log("\n校验完成！")
-            self._log(f"成功: {success_count}, 失败: {error_count}, 总计: {total}")
-            self._log(f"校验结果已保存至: {self.check_result_file}")
-        self._emit(self.sig_done, cancelled, success_count, error_count, total)
+            self._log("\n校验结束")
+            self._log(f"通过: {passed_count}, 有校验错误文件: {invalid_count}, "
+                      f"程序/读取异常文件: {processing_error_count}, 总计: {total}")
+        problem_count = invalid_count + processing_error_count + (0 if report_ok else 1)
+        self._emit(self.sig_done, cancelled, passed_count, problem_count, total)
 
     def _get_check_module(self):
-        """进程内导入 check_resume_valid（只尝试一次）；失败返回 None，由调用方退回子进程"""
+        """导入校验模块（优先包导入，失败再按文件动态加载）。"""
         if self._module_tried:
             return self._module
         self._module_tried = True
@@ -230,57 +263,42 @@ class ResumeValidationDialog(QDialog):
                     spec.loader.exec_module(mod)
                 except Exception:
                     mod = None
-        self._module = mod if (mod is not None and hasattr(mod, 'main')) else None
+        self._module = mod if (mod is not None and hasattr(mod, 'validate_resume_data')) else None
         return self._module
 
-    def _run_check(self, json_file_path):
-        """校验单个文件，返回 (returncode, stdout, stderr)"""
-        args = ['--json', json_file_path, '--output', self.check_result_file, '--append']
-        module = self._get_check_module()
-        if module is not None:
-            return self._call_module_main(module, args)
-        return self._run_subprocess(args)
-
     @staticmethod
-    def _call_module_main(module, args):
-        """在进程内模拟命令行调用 module.main()，捕获输出与 SystemExit"""
-        from io import StringIO
-        with _ARGV_LOCK:
-            old_argv, old_out, old_err = sys.argv, sys.stdout, sys.stderr
-            out, err = StringIO(), StringIO()
-            sys.argv = ['check_resume_valid.py'] + args
-            sys.stdout, sys.stderr = out, err
-            returncode = 0
-            try:
-                module.main()
-            except SystemExit as e:          # argparse 出错或脚本主动 sys.exit
-                code = e.code
-                returncode = 0 if code in (None, 0) else (code if isinstance(code, int) else 1)
-                if isinstance(code, str):
-                    err.write(code)
-            except Exception:
-                returncode = 1
-                err.write(traceback.format_exc())
-            finally:
-                sys.argv, sys.stdout, sys.stderr = old_argv, old_out, old_err
-        return returncode, out.getvalue(), err.getvalue()
+    def _save_report(rows, result_file):
+        """在内存聚合后用 openpyxl 写 xlsx：同目录临时文件成功再 os.replace。
 
-    def _run_subprocess(self, args):
-        """退回方式：用 Python 解释器执行校验脚本（与原脚本模式一致）"""
-        python_exe = sys.executable
-        if getattr(sys, 'frozen', False):          # 打包后 sys.executable 是 exe 自身，必须另找解释器
-            import shutil
-            candidates = [shutil.which('python'), shutil.which('python3'),
-                          os.path.join(os.environ.get('PYTHONHOME', ''), 'python.exe'),
-                          os.path.join(os.environ.get('ProgramFiles', ''), 'Python312', 'python.exe'),
-                          os.path.join(os.environ.get('ProgramFiles(x86)', ''), 'Python312', 'python.exe')]
-            python_exe = next((p for p in candidates if p and os.path.exists(p)), None)
-            if not python_exe:
-                raise Exception("无法找到Python解释器")
-        result = subprocess.run([python_exe, self.check_script_path] + args,
-                                capture_output=True, text=True, errors='replace', timeout=300,
-                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        return result.returncode, result.stdout, result.stderr
+        不依赖 pandas/numpy，窗口仅需校验/展示能力，打包体积更小启动更快。
+        """
+        from openpyxl import Workbook
+        columns = ["校验序号", "人员名称", "校验结果", "来源文件"]
+        output_dir = os.path.dirname(result_file)
+        os.makedirs(output_dir, exist_ok=True)
+        fd, temp_file = tempfile.mkstemp(prefix=".check_result_", suffix=".xlsx", dir=output_dir)
+        os.close(fd)
+        try:
+            workbook = Workbook()
+            worksheet = workbook.active
+            worksheet.title = "校验结果"
+            worksheet.append(columns)
+            for serial, row in enumerate(rows or [], 1):
+                worksheet.append([
+                    serial,
+                    str(row.get("人员名称", "")),
+                    str(row.get("校验结果", "")),
+                    str(row.get("来源文件", "")),
+                ])
+            workbook.save(temp_file)
+            workbook.close()
+            os.replace(temp_file, result_file)
+        finally:
+            if os.path.exists(temp_file):
+                try:
+                    os.remove(temp_file)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------
     # 线程 -> 界面
@@ -302,16 +320,19 @@ class ResumeValidationDialog(QDialog):
         self.progress_bar.setValue(int(done / max(total, 1) * 100))
         self.progress_label.setText(f"已完成 {done}/{total} 文件")
 
-    def _on_done(self, cancelled, success, error, total):
+    def _on_done(self, cancelled, passed, problem, total):
         self.start_button.setEnabled(True)
         self.cancel_button.setEnabled(False)
-        self.progress_label.setText("校验已取消" if cancelled else "校验完成")
+        self.folder_edit.setEnabled(True)
+        self.progress_label.setText("校验已取消" if cancelled else f"校验完成：通过 {passed}，有问题 {problem}，共 {total}")
         if self._closing:                 # 用户在校验中关闭了窗口：线程收尾后释放对话框
+            super().reject()
             self.deleteLater()
             return
-        if not cancelled:
-            _box(self, QMessageBox.Information, "成功",
-                 f"校验完成！\n结果已保存至: {self.check_result_file}", QMessageBox.Ok).exec_()
+        title = "校验已取消（已保存部分结果）" if cancelled else "校验完成"
+        _box(self, QMessageBox.Information, title,
+             f"通过 {passed} 个文件，有校验错误或异常 {problem} 个，共 {total} 个。\n"
+             f"结果已保存至: {self.check_result_file}", QMessageBox.Ok).exec_()
 
     def reject(self):
         """所有关闭途径（取消按钮 / 窗口关闭 / Esc）都会经过 reject()：
@@ -323,6 +344,10 @@ class ResumeValidationDialog(QDialog):
             self._stop_event.set()
             self._closing = True
             self._log("正在取消校验...")
+            self.start_button.setEnabled(False)
+            self.cancel_button.setEnabled(False)
+            self.folder_edit.setEnabled(False)
+            return
         super().reject()
 
 

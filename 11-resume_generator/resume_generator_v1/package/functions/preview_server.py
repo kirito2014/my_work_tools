@@ -21,12 +21,25 @@
 import os
 import sys
 import json
+import html
+import secrets
+import shutil
+import tempfile
 import random
 import threading
 import traceback
 import importlib.util
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
+
+from package.utils.template_resolver import (
+    resolve_bank_template,
+    list_configured_banks_with_templates,
+)
+
+
+# 每次进程启动生成一次性访问令牌，阻止其他本地网页/进程直接调用预览接口。
+_ACCESS_TOKEN = secrets.token_urlsafe(24)
 
 
 # ============================================================
@@ -68,17 +81,23 @@ class PreviewContext:
 
         # 复用主项目已有的渲染模块和键值转换模块
         self.render_module = _load_module("render_from_docx", "render_from_docx.py", base_dir)
+        self.excel_render_module = _load_module("render_2_excel", "render_2_excel.py", base_dir)
         self.key_map_convert = _load_module("key_map_convert", "key_map_convert.py", base_dir)
 
     # ---------------- 数据相关 ----------------
     def get_available_banks(self):
-        """扫描template目录，返回所有可用的docx模板对应的银行名称"""
-        banks = []
-        suffix = "_简历模板.docx"
+        """返回已配置且能解析到 docx/xlsx 模板的银行；历史目录/别名同样支持。"""
+        config_file = os.path.join(getattr(self, "base_dir", ""), "config", "bank_list.config")
+        if os.path.isfile(config_file):
+            return list_configured_banks_with_templates(config_file, self.template_dir)
+        # 配置不存在时保留扫描回退，便于独立测试或恢复旧目录。
+        banks = set()
+        suffixes = ("_简历模板.docx", "_简历模板.xlsx")
         if os.path.isdir(self.template_dir):
             for f in os.listdir(self.template_dir):
-                if f.endswith(suffix):
-                    banks.append(f[: -len(suffix)])
+                for suffix in suffixes:
+                    if f.endswith(suffix):
+                        banks.add(f[: -len(suffix)])
         return sorted(banks)
 
     def pick_random_person(self):
@@ -106,42 +125,57 @@ class PreviewContext:
     def render_preview_pdf(self, bank_name):
         """
         渲染 "指定模板 + 随机一位人员" 的简历，返回 (pdf_path, person_name)
-        渲染链路与批量生成完全一致：JSON数据 -> (可选)key_map_convert长短键转换
-        -> render_from_docx.generate_resume_from_json -> docx -> PDF
+        支持 docx 与 xlsx 模板；每次请求使用独立临时目录，由调用方读取 PDF 后清理。
         """
-        if self.render_module is None or not hasattr(self.render_module, "generate_resume_from_json"):
+        # 白名单校验必须在拼接路径之前，不能接受 ../ 或绝对路径。
+        available = self.get_available_banks()
+        if bank_name not in available:
+            raise ValueError("无效或不可用的银行模板")
+        template_path = resolve_bank_template(self.template_dir, bank_name)
+        if not template_path or not os.path.isfile(template_path):
+            raise FileNotFoundError("未找到该银行可用的简历模板")
+        use_xlsx = template_path.lower().endswith(".xlsx")
+        if use_xlsx:
+            if self.excel_render_module is None or not hasattr(self.excel_render_module, "generate_resume_from_excel_original"):
+                raise RuntimeError("未能加载 render_2_excel 模块，无法预览该 Excel 模板")
+        elif self.render_module is None or not hasattr(self.render_module, "generate_resume_from_json"):
             raise RuntimeError("未能加载 render_from_docx 模块，无法渲染预览")
 
-        template_path = os.path.join(self.template_dir, f"{bank_name}_简历模板.docx")
-        if not os.path.exists(template_path):
-            raise FileNotFoundError(f"未找到该银行的docx模板: {template_path}")
-
         person_name, person_data = self.pick_random_person()
+        request_dir = tempfile.mkdtemp(prefix="preview_", dir=self.temp_dir)
+        try:
+            # 统一转成短键，与正式批渲染保持一致；已是短键的数据保持不变。
+            render_data = person_data
+            if self.key_map_convert and hasattr(self.key_map_convert, "convert_resume_data"):
+                try:
+                    converted = self.key_map_convert.convert_resume_data({person_name: person_data})
+                    render_data = converted.get(person_name, person_data)
+                except Exception as e:
+                    print(f"[preview_server] key_map_convert转换失败，使用原始数据渲染: {e}")
 
-        # 与 batch_render_from_docx.py 中的逻辑保持一致：优先做长键转短键
-        render_data = person_data
-        if self.key_map_convert and hasattr(self.key_map_convert, "convert_resume_data"):
-            try:
-                converted = self.key_map_convert.convert_resume_data({person_name: person_data})
-                render_data = converted.get(person_name, person_data)
-            except Exception as e:
-                print(f"[preview_server] key_map_convert转换失败，使用原始数据渲染: {e}")
-
-        docx_path = self.render_module.generate_resume_from_json(
-            render_data,
-            template_path,
-            self.temp_dir,
-            f"预览_{person_name}",
-            bank_name,
-        )
-        if not docx_path or not os.path.exists(docx_path):
-            raise RuntimeError("docx渲染失败，详情请查看后台控制台日志")
-
-        # Word COM不支持并发调用，整个转换过程加锁串行化；
-        # 多个预览请求同时到达时会排队依次处理，而不是同时创建多个Word实例
-        with _RENDER_LOCK:
-            pdf_path = _convert_docx_to_pdf(docx_path, self.temp_dir)
-        return pdf_path, person_name
+            if use_xlsx:
+                xlsx_path = self.excel_render_module.generate_resume_from_excel_original(
+                    render_data, template_path, request_dir,
+                    f"预览_{person_name}", bank_name,
+                )
+                if not xlsx_path or not os.path.isfile(xlsx_path):
+                    raise RuntimeError("Excel 模板渲染失败，详情请查看后台控制台日志")
+                with _RENDER_LOCK:
+                    pdf_path = _convert_xlsx_to_pdf(xlsx_path, request_dir)
+            else:
+                docx_path = self.render_module.generate_resume_from_json(
+                    render_data, template_path, request_dir,
+                    f"预览_{person_name}", bank_name,
+                )
+                if not docx_path or not os.path.isfile(docx_path):
+                    raise RuntimeError("docx渲染失败，详情请查看后台控制台日志")
+                # Word COM 不支持并发调用，转换串行；每个请求目录独立避免输出竞争。
+                with _RENDER_LOCK:
+                    pdf_path = _convert_docx_to_pdf(docx_path, request_dir)
+            return pdf_path, person_name
+        except BaseException:
+            shutil.rmtree(request_dir, ignore_errors=True)
+            raise
 
 
 _RENDER_LOCK = threading.Lock()
@@ -169,15 +203,20 @@ def _convert_docx_to_pdf(docx_path, output_dir):
     # 必须在当前线程显式初始化COM，否则CreateObject可能报错或行为异常
     comtypes.CoInitialize()
     word = None
+    doc = None
     try:
         word = comtypes.client.CreateObject("Word.Application")
         word.Visible = False
         doc = word.Documents.Open(os.path.abspath(docx_path))
         doc.SaveAs(os.path.abspath(pdf_path), FileFormat=17)  # 17 = wdFormatPDF
-        doc.Close(SaveChanges=False)
     except Exception as e:
         raise RuntimeError(f"docx转PDF失败（请确认本机已安装Word）: {e}")
     finally:
+        if doc is not None:
+            try:
+                doc.Close(SaveChanges=False)
+            except Exception:
+                pass
         if word is not None:
             try:
                 word.Quit(SaveChanges=False)
@@ -190,6 +229,41 @@ def _convert_docx_to_pdf(docx_path, output_dir):
     return pdf_path
 
 
+def _convert_xlsx_to_pdf(xlsx_path, output_dir):
+    """用 Excel COM 把预览 xlsx 导出为 PDF；调用方必须持有 _RENDER_LOCK。"""
+    import comtypes
+    import comtypes.client
+
+    pdf_path = os.path.join(output_dir, os.path.splitext(os.path.basename(xlsx_path))[0] + ".pdf")
+    comtypes.CoInitialize()
+    excel = None
+    workbook = None
+    try:
+        excel = comtypes.client.CreateObject("Excel.Application")
+        excel.Visible = False
+        excel.DisplayAlerts = False
+        workbook = excel.Workbooks.Open(os.path.abspath(xlsx_path), ReadOnly=True)
+        # 0 = xlTypePDF, 0 = xlQualityStandard
+        workbook.ExportAsFixedFormat(0, os.path.abspath(pdf_path))
+    except Exception as e:
+        raise RuntimeError(f"xlsx转PDF失败（请确认本机已安装Excel）: {e}")
+    finally:
+        if workbook is not None:
+            try:
+                workbook.Close(SaveChanges=False)
+            except Exception:
+                pass
+        if excel is not None:
+            try:
+                excel.Quit()
+            except Exception:
+                pass
+        comtypes.CoUninitialize()
+    if not os.path.exists(pdf_path):
+        raise RuntimeError("PDF文件未生成，Excel 转换可能失败")
+    return pdf_path
+
+
 def _warmup_word_com():
     """
     服务启动后在后台线程预热一次Word COM，提前触发comtypes typelib生成，
@@ -199,14 +273,20 @@ def _warmup_word_com():
         try:
             import comtypes
             import comtypes.client
-            comtypes.CoInitialize()
-            try:
-                word = comtypes.client.CreateObject("Word.Application")
-                word.Visible = False
-                word.Quit(SaveChanges=False)
-                print("[preview_server] Word COM 预热完成")
-            finally:
-                comtypes.CoUninitialize()
+            # 预热也使用同一把 Word COM 串行锁，避免与用户首次预览同时创建实例。
+            with _RENDER_LOCK:
+                comtypes.CoInitialize()
+                word = None
+                try:
+                    word = comtypes.client.CreateObject("Word.Application")
+                    word.Visible = False
+                    print("[preview_server] Word COM 预热完成")
+                finally:
+                    try:
+                        if word is not None:
+                            word.Quit(SaveChanges=False)
+                    finally:
+                        comtypes.CoUninitialize()
         except Exception as e:
             print(f"[preview_server] Word COM 预热失败（不影响后续正常使用，仅首次预览会稍慢）: {e}")
 
@@ -246,6 +326,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
   <script>
     var currentController = null;
     var currentBlobUrl = null;
+    var previewToken = {preview_token_literal};
 
     function reload() {{
       var bank = document.getElementById('bankSelect').value;
@@ -262,7 +343,7 @@ _PAGE_TEMPLATE = """<!DOCTYPE html>
       document.getElementById('status').innerText = '正在渲染，请稍候（首次预览可能需要几十秒）...';
       document.getElementById('personName').innerText = '';
 
-      var url = '/render_pdf?bank=' + encodeURIComponent(bank) + '&r=' + Date.now();
+      var url = '/render_pdf?bank=' + encodeURIComponent(bank) + '&token=' + encodeURIComponent(previewToken) + '&r=' + Date.now();
       fetch(url, {{ signal: currentController.signal }})
         .then(function(resp) {{
           if (!resp.ok) {{ throw new Error('服务器返回状态码 ' + resp.status); }}
@@ -316,6 +397,10 @@ def _make_handler(ctx: "PreviewContext"):
         def do_GET(self):
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
+            supplied = (qs.get("token") or [""])[0]
+            if not supplied or not secrets.compare_digest(supplied, _ACCESS_TOKEN):
+                self._send_html(403, _ERROR_PAGE.format(message="访问令牌无效，请从简历生成器重新打开预览。"))
+                return
             try:
                 if parsed.path == "/":
                     self._serve_index(qs)
@@ -325,7 +410,7 @@ def _make_handler(ctx: "PreviewContext"):
                     self.send_error(404, "Not Found")
             except Exception as e:
                 traceback.print_exc()
-                self._send_html(500, _ERROR_PAGE.format(message=str(e)))
+                self._send_html(500, _ERROR_PAGE.format(message="预览失败，请查看桌面程序日志。"))
 
         def _serve_index(self, qs):
             banks = ctx.get_available_banks()
@@ -337,24 +422,31 @@ def _make_handler(ctx: "PreviewContext"):
                 default_bank = banks[0]
             options_html = "".join(
                 '<option value="{b}"{sel}>{b}</option>'.format(
-                    b=b, sel=' selected' if b == default_bank else ''
+                    b=html.escape(b, quote=True), sel=' selected' if b == default_bank else ''
                 )
                 for b in banks
             )
-            html = _PAGE_TEMPLATE.format(options=options_html)
-            self._send_html(200, html)
+            page = _PAGE_TEMPLATE.format(
+                options=options_html,
+                preview_token_literal=json.dumps(_ACCESS_TOKEN),
+            )
+            self._send_html(200, page)
 
         def _serve_pdf(self, qs):
             bank_name = qs.get("bank", [""])[0]
             if not bank_name:
                 self._send_html(400, _ERROR_PAGE.format(message="缺少 bank 参数"))
                 return
+            request_dir = None
             try:
                 pdf_path, person_name = ctx.render_preview_pdf(bank_name)
+                request_dir = os.path.dirname(pdf_path)
                 with open(pdf_path, "rb") as f:
                     body = f.read()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/pdf")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Disposition", 'inline; filename="preview.pdf"')
                 self.send_header("Content-Length", str(len(body)))
                 # 姓名可能含中文，HTTP header需要用latin-1安全的编码方式传递
@@ -367,15 +459,25 @@ def _make_handler(ctx: "PreviewContext"):
             except Exception as e:
                 traceback.print_exc()
                 try:
-                    self._send_html(200, _ERROR_PAGE.format(message=str(e)))
+                    self._send_html(500, _ERROR_PAGE.format(message="预览渲染失败，请检查模板和本机 Office；详情见程序日志。"))
                 except Exception:
                     pass
+            finally:
+                # 响应正文读取/发送完毕后不再保留含真实简历的 docx/xlsx/pdf。
+                if request_dir:
+                    shutil.rmtree(request_dir, ignore_errors=True)
 
         def _send_html(self, status, html):
             body = html.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                             "style-src 'self' 'unsafe-inline'; frame-src blob:; object-src 'none'")
             self.end_headers()
             self.wfile.write(body)
 
@@ -418,9 +520,6 @@ def start_server_background(base_dir, preferred_port=8899, max_attempts=10):
     _server_thread.start()
     print(f"[preview_server] 预览服务已在后台启动: http://127.0.0.1:{_server_port}/")
 
-    # 后台预热一次Word COM，避免用户第一次点预览时卡在typelib生成上
-    _warmup_word_com()
-
     return _server_port
 
 
@@ -431,7 +530,7 @@ def get_server_port():
 def get_preview_url(bank_name=None):
     if _server_port is None:
         return None
-    url = f"http://127.0.0.1:{_server_port}/"
+    query = {"token": _ACCESS_TOKEN}
     if bank_name:
-        url += f"?bank={bank_name}"
-    return url
+        query["bank"] = bank_name
+    return f"http://127.0.0.1:{_server_port}/?{urlencode(query)}"
