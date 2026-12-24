@@ -81,6 +81,7 @@ hiddenimports = [
     "package.utils.template_resolver",
     "package.utils.icon_converter",
     "bank_management",
+    "bank_selector",
     "check_ui",
     "pythoncom",
     "pywintypes",

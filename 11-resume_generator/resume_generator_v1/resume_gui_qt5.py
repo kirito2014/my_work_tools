@@ -102,6 +102,7 @@ from package.utils.safety import (
     is_valid_docx,
 )
 from package.utils.template_resolver import resolve_bank_template
+from bank_selector import BankComboBox, BANK_SELECTOR_QSS, bank_matches
 
 # ======================================================================
 # 线程 <-> UI 桥接、消息框、文件对话框
@@ -500,7 +501,9 @@ def apply_blue_theme(app):
     app.setPalette(pal)
     app.setFont(QFont("Microsoft YaHei UI", 10))
     check, arrow = _make_icons()
-    app.setStyleSheet(BLUE_QSS.replace("@CHECK@", check).replace("@ARROW@", arrow))
+    app.setStyleSheet(
+        BLUE_QSS.replace("@CHECK@", check).replace("@ARROW@", arrow) + "\n" + BANK_SELECTOR_QSS
+    )
 
 
 
@@ -645,6 +648,10 @@ class ResumeGeneratorGUI(QMainWindow):
 
     def _open_preview(self):
         """打开预览网页，默认带上当前选中的银行模板"""
+        bank = self._current_bank()
+        if not bank or bank not in self.bank_combobox.bank_names():
+            show_warning("提示", "请输入或选择有效的银行名称后再预览")
+            return
         if preview_server is None or preview_server.get_server_port() is None:
             if not self._start_preview_server():
                 show_warning("提示", "预览服务启动失败，请查看日志")
@@ -652,7 +659,7 @@ class ResumeGeneratorGUI(QMainWindow):
         if preview_server is None or preview_server.get_server_port() is None:
             show_warning("提示", "预览服务未启动，请稍后重试或查看日志")
             return
-        url = preview_server.get_preview_url(self._current_bank())
+        url = preview_server.get_preview_url(bank)
         webbrowser.open(url)
 
     # ==================================================================
@@ -922,8 +929,8 @@ class ResumeGeneratorGUI(QMainWindow):
         self.logo_label.setAlignment(Qt.AlignCenter)
         bank_row.addWidget(self.logo_label)
         bank_row.addWidget(QLabel("银行:"))
-        self.bank_combobox = QComboBox()
-        self.bank_combobox.setMinimumWidth(200)
+        self.bank_combobox = BankComboBox()
+        self.bank_combobox.setMinimumWidth(240)
         self.bank_combobox.addItems(self._get_bank_list())
         self.bank_combobox.activated.connect(lambda _i: self._update_bank_logo())
         bank_row.addWidget(self.bank_combobox)
@@ -1036,7 +1043,16 @@ class ResumeGeneratorGUI(QMainWindow):
 
 
     def _current_bank(self):
-        return self.bank_combobox.currentText()
+        text = self.bank_combobox.currentText().strip()
+        banks = self.bank_combobox.bank_names()
+        if text in banks:
+            return text
+        # 兼容用户输入唯一前缀/片段后直接点击“生成/预览”的情形（未按回车）。
+        matches = [bank for bank in banks if bank_matches(bank, text)]
+        if text and len(matches) == 1:
+            self.bank_combobox.accept_bank(matches[0])
+            return matches[0]
+        return text
 
     def _update_bank_logo(self):
         """根据选择的银行更新 logo 显示（支持 ico / png）"""
@@ -2189,8 +2205,9 @@ class ResumeGeneratorGUI(QMainWindow):
 
     def _generate_resumes(self):
         bankname = self._current_bank()
-        if not bankname:
-            self._log("请选择银行")
+        if not bankname or bankname not in self.bank_combobox.bank_names():
+            self._log("请选择有效的银行（可输入名称片段从联想结果中选择）")
+            show_warning("提示", "请输入或选择有效的银行名称")
             return
 
         mode = self._generate_mode()
@@ -3468,6 +3485,7 @@ def main():
         # 顺带验证被隐藏导入的打包模块可以从 PYZ 导入（不读取任何真实简历）。
         import importlib
         for module_name in (
+            "bank_selector",
             "package.functions.doc_2_json", "package.functions.doc_2_json_alter",
             "package.functions.doc_converter", "package.functions.render_from_docx",
             "package.functions.render_2_excel", "package.functions.batch_render_from_docx",
