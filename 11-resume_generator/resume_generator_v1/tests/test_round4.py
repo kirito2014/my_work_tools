@@ -26,7 +26,7 @@ ACTIVE_SOURCE_FILES = [
     "package/functions/update_specific_jsons.py", "package/functions/check_resume_valid.py",
     "package/utils/excel_reader.py", "package/utils/excel_helper.py",
     "package/utils/safety.py", "package/utils/template_resolver.py",
-    "package/utils/icon_converter.py",
+    "package/utils/icon_converter.py", "package/utils/resume_photo.py",
 ]
 
 

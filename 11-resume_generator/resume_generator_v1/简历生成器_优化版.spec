@@ -80,6 +80,8 @@ hiddenimports = [
     "package.utils.safety",
     "package.utils.template_resolver",
     "package.utils.icon_converter",
+    "package.utils.resume_photo",
+    "pymupdf",
     "bank_management",
     "bank_selector",
     "check_ui",

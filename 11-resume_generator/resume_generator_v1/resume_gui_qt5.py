@@ -411,6 +411,7 @@ QComboBox::down-arrow { image: url(@ARROW@); width: 12px; height: 8px; }
 QLabel { background: transparent; }
 QLabel#hint { color: #2563EB; font-style: italic; font-size: 9pt; }
 QLabel#status { color: #2563EB; font-weight: bold; }
+QLabel#photoFolderLabel { color: #1D4ED8; font-weight: bold; }
 QLabel#percent { color: #1D4ED8; font-weight: bold; min-width: 44px; }
 QLabel#titleLabel { color: #1E3A8A; font-size: 16pt; font-weight: bold; }
 QLabel#logo { background: white; border: 1px solid #B9CFF2; border-radius: 6px; font-size: 8pt; color: #5B6B84; }
@@ -586,6 +587,7 @@ class ResumeGeneratorGUI(QMainWindow):
         self.employee_numbers_var = TextVar()
         self.preprocess_resume_folder = TextVar()
         self.merge_resume_folder = TextVar()
+        self.photo_folder_var = TextVar()
         self.selected_persons = []
         self.selected_list = []            # 选中的员工编号
 
@@ -652,6 +654,11 @@ class ResumeGeneratorGUI(QMainWindow):
         if not bank or bank not in self.bank_combobox.bank_names():
             show_warning("提示", "请输入或选择有效的银行名称后再预览")
             return
+        chosen_photo_dir = (self.photo_folder_var.get() or "").strip()
+        if chosen_photo_dir and not os.path.isdir(chosen_photo_dir):
+            show_warning("照片路径无效", "请重新选择有效的照片文件夹，或清空该路径使用简历文件所在目录。")
+            return
+        photo_dir = self._effective_photo_dir(os.path.join(self.base_dir, "output", "modify_json"))
         if preview_server is None or preview_server.get_server_port() is None:
             if not self._start_preview_server():
                 show_warning("提示", "预览服务启动失败，请查看日志")
@@ -659,6 +666,9 @@ class ResumeGeneratorGUI(QMainWindow):
         if preview_server is None or preview_server.get_server_port() is None:
             show_warning("提示", "预览服务未启动，请稍后重试或查看日志")
             return
+        if hasattr(preview_server, "set_photo_dir"):
+            preview_server.set_photo_dir(photo_dir)
+            self._log(f"预览照片目录已随主界面更新: {photo_dir}")
         url = preview_server.get_preview_url(bank)
         webbrowser.open(url)
 
@@ -835,7 +845,7 @@ class ResumeGeneratorGUI(QMainWindow):
         self.tech_edit.setPlaceholderText("请选择技术人员信息 Excel 文件")
         self.tech_info_file_path.bind(self.tech_edit)
         h1.addWidget(self.tech_edit, 1)
-        h1.addWidget(self._btn("选择Excel文件", self._select_tech_info_file, accent=True, min_width=120))
+        h1.addWidget(self._btn("选择Excel文件", self._select_tech_info_file, min_width=120))
         h1.addWidget(self._btn("解析信息", self._parse_tech_info, accent=True, min_width=90))
         root.addWidget(g1)
 
@@ -846,7 +856,7 @@ class ResumeGeneratorGUI(QMainWindow):
         self.resume_edit.setPlaceholderText("请选择简历文件夹")
         self.resume_file_path.bind(self.resume_edit)
         h2.addWidget(self.resume_edit, 1)
-        h2.addWidget(self._btn("选择文件路径", self._select_file, accent=True, min_width=120))
+        h2.addWidget(self._btn("选择文件路径", self._select_file, min_width=120))
         h2.addWidget(self._btn("开始解析", self._start_parse, accent=True, min_width=90))
         root.addWidget(g2)
 
@@ -939,6 +949,19 @@ class ResumeGeneratorGUI(QMainWindow):
         bank_row.addWidget(self._btn("预览效果", self._open_preview, min_width=100))
         bank_row.addStretch(1)
         gl.addLayout(bank_row)
+
+        # 简历照片（第一轮：仅 Word 模板；留空时跟随当前简历文件夹）
+        photo_row = QHBoxLayout()
+        self.photo_folder_label = QLabel("照片文件夹:")
+        self.photo_folder_label.setObjectName("photoFolderLabel")
+        photo_row.addWidget(self.photo_folder_label)
+        self.photo_edit = QLineEdit()
+        self.photo_edit.setPlaceholderText("留空则默认使用简历文件所在目录（支持 jpg/jpeg/png/bmp/tif 和单页证件照 PDF）")
+        self.photo_folder_var.bind(self.photo_edit)
+        photo_row.addWidget(self.photo_edit, 1)
+        photo_row.addWidget(self._btn("选择照片路径", self._select_photo_folder, min_width=110))
+        photo_row.addWidget(self._btn("清除", lambda: self.photo_folder_var.set("")))
+        gl.addLayout(photo_row)
 
         # 按名单选择人员
         self.list_select_frame = QGroupBox("按名单选择人员")
@@ -1128,6 +1151,30 @@ class ResumeGeneratorGUI(QMainWindow):
         if folder_path:
             self.resume_file_path.set(folder_path)
             self._log(f"已选择文件夹: {folder_path}")
+
+    def _select_photo_folder(self):
+        """选择简历照片所在文件夹；不选择时生成阶段回退到简历文件所在目录。"""
+        initial_dir = (self.photo_folder_var.get().strip()
+                       or self.resume_file_path.get().strip()
+                       or self.base_dir)
+        folder_path = ask_directory(initialdir=initial_dir, title="选择照片文件夹")
+        if folder_path:
+            self.photo_folder_var.set(folder_path)
+            self._log(f"已选择照片文件夹: {folder_path}")
+
+    def _effective_photo_dir(self, default_dir=None):
+        """返回本次生成使用的照片目录。
+
+        明确选择了照片文件夹时优先使用；留空时优先跟随源简历文件夹
+        ``resume_file_path``，尚未选择源文件夹则使用简历 JSON 所在目录。
+        """
+        chosen = (self.photo_folder_var.get() or "").strip()
+        if chosen:
+            return chosen
+        resume_dir = (self.resume_file_path.get() or "").strip()
+        if resume_dir and os.path.isdir(resume_dir):
+            return resume_dir
+        return default_dir or os.path.join(base_dir, "output", "modify_json")
 
     def _select_tech_info_file(self):
         """选择技术人员信息Excel文件"""
@@ -2209,6 +2256,11 @@ class ResumeGeneratorGUI(QMainWindow):
             self._log("请选择有效的银行（可输入名称片段从联想结果中选择）")
             show_warning("提示", "请输入或选择有效的银行名称")
             return
+        chosen_photo_dir = (self.photo_folder_var.get() or "").strip()
+        if chosen_photo_dir and not os.path.isdir(chosen_photo_dir):
+            self._log(f"照片文件夹不存在或不是有效文件夹: {chosen_photo_dir}")
+            show_warning("照片路径无效", "请重新选择有效的照片文件夹，或清空该路径使用简历文件所在目录。")
+            return
 
         mode = self._generate_mode()
         if mode == "all":
@@ -2533,6 +2585,12 @@ class ResumeGeneratorGUI(QMainWindow):
 
             # 步骤5：批生成
             if batch_render_module and hasattr(batch_render_module, 'batch_generate_resumes'):
+                photo_dir = self._effective_photo_dir(modify_dir)
+                chosen_photo_dir = (self.photo_folder_var.get() or "").strip()
+                photo_source = "已选择" if chosen_photo_dir else "未单独选择，默认跟随简历文件"
+                self._log(f"【照片】照片目录（{photo_source}）: {photo_dir}")
+                if not os.path.isdir(photo_dir):
+                    self._log("[照片警告] 当前照片目录不存在，将不处理照片，继续生成简历")
                 self._log(f"【步骤5】调用批生成功能，JSON目录: {modify_dir}，模板: {os.path.basename(template_path)}")
                 output_dir = os.path.join(base_dir, "output", bankname)
                 os.makedirs(output_dir, exist_ok=True)
@@ -2554,7 +2612,9 @@ class ResumeGeneratorGUI(QMainWindow):
                     json_files_dir=modify_dir,
                     template_path=template_path,
                     bankname=bankname,
-                    person_names=person_names
+                    person_names=person_names,
+                    photo_dir=photo_dir,
+                    photo_log=self._log,
                 )
                 after_outputs = _output_snapshot()
                 changed_outputs = [n for n in after_outputs if before_outputs.get(n) != after_outputs[n]]
@@ -3492,6 +3552,7 @@ def main():
             "package.functions.update_specific_jsons", "package.functions.add_special_info",
             "package.functions.merge_files", "package.functions.preview_server",
             "package.functions.get_emp_list", "package.utils.excel_reader",
+            "package.utils.resume_photo", "pymupdf",
         ):
             importlib.import_module(module_name)
         print("RESUME_GUI_SMOKE_OK", "optimized-ui", flush=True)

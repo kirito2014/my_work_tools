@@ -1,7 +1,8 @@
 import os,sys
 import json
 from datetime import datetime
-from docxtpl import DocxTemplate
+from docxtpl import DocxTemplate, InlineImage
+from docx.shared import Mm
 
 # 处理PyInstaller打包后的路径问题
 if getattr(sys, 'frozen', False):
@@ -135,7 +136,7 @@ def sanitize_template_data(data, parent_key=None):
     return data
 
 
-def generate_resume_from_json(person_data, template_path, output_folder, person_name, bankname=None, merge_to_single_file=False):
+def generate_resume_from_json(person_data, template_path, output_folder, person_name, bankname=None, merge_to_single_file=False, photo=None):
     """
     根据JSON数据和Word模板生成简历文档。
 
@@ -145,6 +146,7 @@ def generate_resume_from_json(person_data, template_path, output_folder, person_
     :param person_name: 人员姓名。
     :param bankname: 银行名称，用于文件名前缀。
     :param merge_to_single_file: 是否合并到单个Excel文件（仅对Excel模板有效）。
+    :param photo: 可选的 PreparedPhoto（package.utils.resume_photo）；仅 Word 模板使用。
     :return: 生成的简历文件路径。
     """
 
@@ -207,12 +209,22 @@ def generate_resume_from_json(person_data, template_path, output_folder, person_
                 return None
         
         sanitized_data = sanitize_template_data(person_data)
-        
+
         # 加载Word模板
         doc = DocxTemplate(template_path)
 
+        render_context = sanitized_data
+        if photo is not None:
+            # 不裁切、不拉伸；宽高由照片模块按原比例限制在模板照片位最大范围内。
+            render_context["photo"] = InlineImage(
+                doc,
+                str(photo.prepared_path),
+                width=Mm(photo.width_mm),
+                height=Mm(photo.height_mm),
+            )
+
         # 渲染模板
-        doc.render(sanitized_data)
+        doc.render(render_context)
 
         # 生成文件名
         current_date = datetime.now().strftime("%Y%m%d")
@@ -309,7 +321,7 @@ def check_json_data_validity(json_data):
     return True, "数据有效"
 
 
-def process_json_data(json_data, template_path, input_file, output_folder, person_names="all", bankname=None):
+def process_json_data(json_data, template_path, input_file, output_folder, person_names="all", bankname=None, photo_library=None):
     """
     修改后的处理函数：
     1. 强制更新机制：始终删除已存在的JSON并重新生成
@@ -537,12 +549,17 @@ def process_json_data(json_data, template_path, input_file, output_folder, perso
                 # Word模板或单个人员，使用原有逻辑
                 for person_name in valid_names:
                     export_name = export_name_map.get(person_name, person_name)
+                    prepared_photo = None
+                    if photo_library is not None:
+                        # 照片是渲染期附件：只使用已转换在内存中的数据，不写入简历 JSON。
+                        prepared_photo = photo_library.prepare_for_person(emp_no, export_name)
                     output_path = generate_resume_from_json(
                         data[person_name],
                         template_path,
                         output_folder,
                         export_name,
                         bankname,
+                        photo=prepared_photo,
                     )
                     if output_path: 
                         success_count += 1

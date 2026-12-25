@@ -30,6 +30,10 @@ sys.path.append(project_root)
 from package.utils.safety import (
     normalize_emp_no, normalize_emp_nos, atomic_write_json, is_valid_docx,
 )
+from package.utils.resume_photo import (
+    PhotoLibrary,
+    DEFAULT_PHOTO_MAX_WIDTH_MM, DEFAULT_PHOTO_MAX_HEIGHT_MM,
+)
 
 # 导入doc_converter模块
 doc_converter = None
@@ -189,7 +193,10 @@ def check_json_data_validity(json_data):
     
     return True, "数据有效"
 
-def batch_generate_resumes(json_files_dir, template_path, bankname, person_names="all"):
+def batch_generate_resumes(json_files_dir, template_path, bankname, person_names="all",
+                           photo_dir=None, photo_log=None,
+                           photo_max_width_mm=DEFAULT_PHOTO_MAX_WIDTH_MM,
+                           photo_max_height_mm=DEFAULT_PHOTO_MAX_HEIGHT_MM):
     """
     批量生成简历功能
     
@@ -197,6 +204,10 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
     :param template_path: Word模板文件路径
     :param bankname: 银行名称
     :param person_names: 要生成简历的人员名单，默认为"all"表示全部生成
+    :param photo_dir: 照片目录；None 或空字符串时默认使用 json_files_dir（简历 JSON 同目录）
+    :param photo_log: 可选的日志回调（GUI 传入 self._log），同时仍会 print
+    :param photo_max_width_mm: 模板照片位最大宽度，等比适配，不裁切
+    :param photo_max_height_mm: 模板照片位最大高度，等比适配，不裁切
     """
     # 检查输入参数
     if not os.path.isdir(json_files_dir):
@@ -243,6 +254,10 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
     # 检查是否为Excel模板，如果是则使用批量合并功能（无论文件数量多少）
     if template_path.lower().endswith(('.xlsx', '.xls')):
         print(f"[INFO] 检测到Excel模板，使用批量合并功能（共{total_files}个JSON文件）")
+        photo_notice = "[照片] 第一轮照片功能仅支持 Word .docx 模板，Excel 模板暂不处理照片"
+        print(photo_notice)
+        if photo_log:
+            photo_log(photo_notice)
         
         try:
             # 创建临时目录存放所有JSON文件
@@ -326,6 +341,37 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
     else:
         # 非Excel模板，使用原有逻辑
         print(f"[INFO] 使用标准处理模式（非Excel模板）")
+        photo_library = None
+        photo_message_cursor = 0
+        actual_photo_dir = photo_dir or json_files_dir
+        try:
+            photo_library = PhotoLibrary(
+                actual_photo_dir,
+                max_width_mm=photo_max_width_mm,
+                max_height_mm=photo_max_height_mm,
+            )
+        except Exception as exc:
+            photo_warning = f"[照片警告] {exc}；将不处理照片，继续生成简历"
+            print(photo_warning)
+            if photo_log:
+                photo_log(photo_warning)
+        if photo_library is not None:
+            photo_info = (f"[照片] 照片目录: {photo_library.directory}；"
+                          f"识别候选 {photo_library.candidate_count} 个；"
+                          f"最大显示范围 {photo_max_width_mm:g}×{photo_max_height_mm:g} mm（等比适配、不裁切）")
+            print(photo_info)
+            if photo_log:
+                photo_log(photo_info)
+
+        def _flush_photo_messages():
+            nonlocal photo_message_cursor
+            if photo_library is None:
+                return
+            for photo_message in photo_library.messages[photo_message_cursor:]:
+                print(f"  {photo_message}")
+                if photo_log:
+                    photo_log(photo_message)
+            photo_message_cursor = len(photo_library.messages)
         
         # 处理每个JSON文件
         for index, json_file in enumerate(json_files, 1):
@@ -370,8 +416,10 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
                     input_file=None,  # 批量生成时不需要input_file
                     output_folder=output_dir,
                     person_names="all",  # 处理文件中的所有人员
-                    bankname=bankname
+                    bankname=bankname,
+                    photo_library=photo_library,
                 )
+                _flush_photo_messages()
                 if rendered is True:
                     success_count += 1
                     print(f"  - 处理完成")
@@ -392,6 +440,13 @@ def batch_generate_resumes(json_files_dir, template_path, bankname, person_names
                 failed_count += 1
                 import traceback
                 traceback.print_exc()
+
+        if photo_library is not None:
+            photo_summary = photo_library.summary()
+            print(photo_summary)
+            if photo_log:
+                photo_log(photo_summary)
+            photo_library.close()
     
     # 输出统计信息
     print("\n" + "=" * 50)

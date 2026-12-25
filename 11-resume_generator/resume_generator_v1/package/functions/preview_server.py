@@ -36,10 +36,22 @@ from package.utils.template_resolver import (
     resolve_bank_template,
     list_configured_banks_with_templates,
 )
+from package.utils.resume_photo import PhotoLibrary
 
 
 # 每次进程启动生成一次性访问令牌，阻止其他本地网页/进程直接调用预览接口。
 _ACCESS_TOKEN = secrets.token_urlsafe(24)
+# “预览效果”与主界面当前照片目录联动：GUI 每次打开预览前调用 set_photo_dir()。
+# None 表示未选择，此时 Word 预览默认使用简历 JSON 所在目录。
+_preview_photo_dir = None
+
+
+def set_photo_dir(photo_dir):
+    """更新下一次/后续预览请求使用的照片目录（仅 Word .docx 模板生效）。"""
+    global _preview_photo_dir
+    value = os.fspath(photo_dir).strip() if photo_dir is not None else ""
+    _preview_photo_dir = value or None
+    return _preview_photo_dir
 
 
 # ============================================================
@@ -101,7 +113,12 @@ class PreviewContext:
         return sorted(banks)
 
     def pick_random_person(self):
-        """从 output/modify_json 目录中随机挑选一位人员的数据"""
+        """从 output/modify_json 目录中随机挑选一位人员，并返回文件名中的身份。
+
+        返回 ``(显示名, 原始人员数据, (工号, 文件名姓名))``。简历文件名里的姓名
+        才保留重复姓名数字后缀，预览照片匹配必须使用它，不能用 JSON 内部可能
+        丢了数字的姓名。
+        """
         if not os.path.isdir(self.modify_json_dir):
             raise FileNotFoundError(f"JSON目录不存在: {self.modify_json_dir}，请先解析简历入库")
 
@@ -116,7 +133,13 @@ class PreviewContext:
                     data = json.load(f)
                 if data:
                     person_name = random.choice(list(data.keys()))
-                    return person_name, data[person_name]
+                    stem = os.path.splitext(fname)[0]
+                    parts = stem.split("_", 2)
+                    if len(parts) >= 2 and parts[0].strip() and parts[1].strip():
+                        identity = (parts[0].strip(), parts[1].strip())
+                    else:
+                        identity = None
+                    return person_name, data[person_name], identity
             except Exception:
                 continue
         raise ValueError("modify_json 目录下的JSON文件均为空或无法解析")
@@ -141,7 +164,20 @@ class PreviewContext:
         elif self.render_module is None or not hasattr(self.render_module, "generate_resume_from_json"):
             raise RuntimeError("未能加载 render_from_docx 模块，无法渲染预览")
 
-        person_name, person_data = self.pick_random_person()
+        picked = self.pick_random_person()
+        if len(picked) == 3:
+            person_name, person_data, file_identity = picked
+        else:
+            # 兼容旧测试/旧调用方仍返回二元组的随机选人回调。
+            person_name, person_data = picked
+            file_identity = None
+        if file_identity is None:
+            basic = person_data.get("BasicInfo") or {}
+            addition = person_data.get("AdditionInfo") or {}
+            emp_no = basic.get("EmpNo") or addition.get("EmpNo") or ""
+            display_name = basic.get("Name") or addition.get("Name") or person_name
+            file_identity = (str(emp_no).strip() if emp_no else "",
+                             str(display_name).strip() if display_name else "")
         request_dir = tempfile.mkdtemp(prefix="preview_", dir=self.temp_dir)
         try:
             # 统一转成短键，与正式批渲染保持一致；已是短键的数据保持不变。
@@ -163,10 +199,31 @@ class PreviewContext:
                 with _RENDER_LOCK:
                     pdf_path = _convert_xlsx_to_pdf(xlsx_path, request_dir)
             else:
-                docx_path = self.render_module.generate_resume_from_json(
-                    render_data, template_path, request_dir,
-                    f"预览_{person_name}", bank_name,
-                )
+                photo_library = None
+                prepared_photo = None
+                try:
+                    effective_photo_dir = (
+                        getattr(self, "photo_dir", None) or _preview_photo_dir
+                        or getattr(self, "modify_json_dir", None)
+                        or os.path.join(self.base_dir, "output", "modify_json")
+                    )
+                    try:
+                        photo_library = PhotoLibrary(effective_photo_dir)
+                    except Exception as photo_exc:
+                        print(f"[preview_server] 照片目录不可用，预览按无照片方式: {photo_exc}")
+                    if photo_library is not None:
+                        emp_no, photo_name = file_identity
+                        prepared_photo = photo_library.prepare_for_person(emp_no, photo_name)
+                        for photo_message in photo_library.messages:
+                            print(f"[preview_server] {photo_message}")
+                    docx_path = self.render_module.generate_resume_from_json(
+                        render_data, template_path, request_dir,
+                        f"预览_{person_name}", bank_name,
+                        photo=prepared_photo,
+                    )
+                finally:
+                    if photo_library is not None:
+                        photo_library.close()
                 if not docx_path or not os.path.isfile(docx_path):
                     raise RuntimeError("docx渲染失败，详情请查看后台控制台日志")
                 # Word COM 不支持并发调用，转换串行；每个请求目录独立避免输出竞争。
